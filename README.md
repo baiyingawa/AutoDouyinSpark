@@ -117,10 +117,12 @@ AutoDouyinSpark/
 {
   "target_users": ["好友A", "好友B"],
   "message_template": "[Auto]火花火花！{time}",
-  "morningStart": 1,
-  "morningEnd": 7,
-  "eveningStart": 17,
-  "eveningEnd": 19,
+  "timeWindowsEnabled": true,
+  "timeWindows": [
+    { "start": 1, "end": 7 },
+    { "start": 17, "end": 19 }
+  ],
+  "autoStart": false,
   "hideBrowser": true
 }
 ```
