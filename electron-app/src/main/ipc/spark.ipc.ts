@@ -1,23 +1,22 @@
 /**
  * spark.ipc.ts - 续火花 IPC Handler
  */
-import { ipcMain, BrowserWindow } from 'electron';
+import { ipcMain } from 'electron';
 import { IPC_CHANNELS } from '../../shared/ipc-channels';
 import { pythonEngine } from '../python-engine';
 import { getDefaultScheduler } from '../scheduler';
+import { getSparkSchedulerTaskStatus } from '../task-scheduler';
+import { promptRiskVerification } from '../risk-verification';
 
 export function registerSparkHandlers(): void {
   // 发送火花
-  ipcMain.handle(IPC_CHANNELS.SPARK_SEND, async (_event, force?: boolean) => {
+  ipcMain.handle(IPC_CHANNELS.SPARK_SEND, async (_event, force?: boolean, users?: string[]) => {
     try {
-      const result = await pythonEngine.send(!!force);
-
-      // 发送后检查登录是否已过期
-      const loginResult = await pythonEngine.checkLogin();
-      if (loginResult.valid === false) {
-        BrowserWindow.getAllWindows().forEach((w) => {
-          w.webContents.send(IPC_CHANNELS.AUTH_LOGIN_EXPIRED);
-        });
+      const selectedUsers = Array.isArray(users) ? users.filter((user) => typeof user === 'string' && user.trim()) : [];
+      let result = await pythonEngine.send(!!force, selectedUsers);
+      if (result.captchaRequired) {
+        const verified = await promptRiskVerification();
+        if (verified) result = await pythonEngine.send(!!force, selectedUsers);
       }
 
       return {
@@ -27,7 +26,8 @@ export function registerSparkHandlers(): void {
         failedUsers: result.failedUsers || [],
         screenshots: result.screenshots || [],
         message: result.message,
-        cookieValid: loginResult.valid !== false,
+        error: result.error,
+        captchaRequired: result.captchaRequired === true,
       };
     } catch (err) {
       return { success: false, sentCount: 0, failCount: 0, failedUsers: [], screenshots: [], error: String(err) };
@@ -52,6 +52,8 @@ export function registerSparkHandlers(): void {
         cookieNames: statusResult.cookieNames || [],
         avatars: statusResult.avatars || {},
         lastSend: statusResult.lastSend || null,
+        sentUsers: statusResult.sentUsers || [],
+        sendRecords: statusResult.sendRecords || [],
         schedulerRunning: scheduler.isRunning(),
       };
     } catch (err) {
@@ -72,14 +74,7 @@ export function registerSparkHandlers(): void {
   ipcMain.handle(IPC_CHANNELS.SPARK_REFRESH_DAYS, async (_event, force = false) => {
     try {
       const result = await pythonEngine.refreshDays(!!force);
-      // 刷新后检查登录状态
-      const loginResult = await pythonEngine.checkLogin();
-      if (loginResult.valid === false) {
-        BrowserWindow.getAllWindows().forEach((w) => {
-          w.webContents.send(IPC_CHANNELS.AUTH_LOGIN_EXPIRED);
-        });
-      }
-      return { success: result.success !== false };
+      return { success: result.success === true, error: result.error };
     } catch (err) {
       return { success: false, error: String(err) };
     }
@@ -88,6 +83,7 @@ export function registerSparkHandlers(): void {
   // 调度器状态
   ipcMain.handle(IPC_CHANNELS.SPARK_SCHEDULER_STATUS, async () => {
     const scheduler = getDefaultScheduler();
-    return { success: true, running: scheduler.isRunning() };
+    const task = await getSparkSchedulerTaskStatus();
+    return { success: true, ...scheduler.getStatus(), task };
   });
 }

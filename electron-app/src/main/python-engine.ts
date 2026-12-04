@@ -44,12 +44,18 @@ export class PythonEngine {
     this.config = { timeout: 120000, ...config };
   }
 
-  private async callEngine(action: string, extra: string[] = [], stdin?: string): Promise<any> {
+  private async callEngine(
+    action: string,
+    extra: string[] = [],
+    stdin?: string,
+    dataDir = getDataDir(),
+    timeout = this.config.timeout,
+  ): Promise<any> {
     const args = buildArgs(action, extra);
     const result = await this.pm.exec(
       path.resolve(getEnginePath()),
-      ['--data-dir', getDataDir(), '--action', action, '--json', ...extra],
-      { timeout: this.config.timeout, stdin }
+      ['--data-dir', dataDir, '--action', action, '--json', ...extra],
+      { timeout, stdin }
     );
 
     if (!result.success) {
@@ -83,14 +89,16 @@ export class PythonEngine {
   }
 
   // --- 发送 ---
-  async send(force: boolean = false): Promise<any> {
-    const extra = force ? ['--force'] : [];
-    return this.callEngine('send', extra);
+  async send(force: boolean = false, users: string[] = []): Promise<any> {
+    const extra = force ? ['--force', ...(users.length ? ['--users', ...users] : [])] : [];
+    // 单个好友加载慢或多浏览器并发时，2 分钟会强制结束 Python 并关闭浏览器。
+    return this.callEngine('send', extra, undefined, getDataDir(), 600000);
   }
 
   // --- 刷新天数 ---
   async refreshDays(force = false): Promise<any> {
-    return this.callEngine('refresh-days', force ? ['--force'] : []);
+    // 仅抓取天数也需要等待聊天页完整加载，不能沿用默认两分钟超时。
+    return this.callEngine('refresh-days', force ? ['--force'] : [], undefined, getDataDir(), 300000);
   }
 
   // --- 登录 ---
@@ -116,6 +124,14 @@ export class PythonEngine {
 
   async loginImport(cookieJson: string): Promise<any> {
     return this.callEngine('login-import', [], cookieJson);
+  }
+
+  async identifySelf(): Promise<any> {
+    return this.callEngine('identify-self');
+  }
+
+  async riskVerify(dataDir?: string): Promise<any> {
+    return this.callEngine('risk-verify', [], undefined, dataDir || getDataDir());
   }
 
   async checkLogin(): Promise<any> {

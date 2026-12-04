@@ -1,7 +1,6 @@
 """
 抖音自动续火花脚本
-功能：每天在指定时间段发送 "[Ai]火花火花！+日期+时间" 给指定用户列表
-时间窗口：1:00~7:00 或 17:00~19:00，每天最多发送一次
+
 """
 
 import json
@@ -11,6 +10,8 @@ import sys
 import re
 import unicodedata
 import ctypes
+import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone, timedelta
 from playwright.sync_api import sync_playwright
 
@@ -29,6 +30,13 @@ def _get_real_appdata():
 class LoginExpiredException(Exception):
     """Cookie 已过期异常——页面检测到「登录后」/「扫码登录」"""
     pass
+
+
+class RiskVerificationRequired(Exception):
+    pass
+
+
+RISK_VERIFICATION_REQUIRED = False
 
 
 # 自动探测 Playwright Chromium 路径（优先使用已安装的完整版 Chrome）
@@ -111,7 +119,8 @@ def _migrate_legacy_files(src_dir, dst_dir):
 _migrate_legacy_files(SCRIPT_DIR, SHARED_DATA_DIR)
 
 _CONFIG_FILE = os.path.join(SHARED_DATA_DIR, "spark_config.json")
-TARGET_USERS = ["淋雨也走", "酸菜鱼米"]
+# 好友列表唯一来源为共享数据目录中的 spark_config.json；没有配置时不发送任何对象。
+TARGET_USERS = []
 if os.path.exists(_CONFIG_FILE):
     try:
         with open(_CONFIG_FILE, "r", encoding="utf-8") as _f:
@@ -121,26 +130,41 @@ if os.path.exists(_CONFIG_FILE):
                 TARGET_USERS = _users
     except Exception:
         pass
-# 去重：防止配置文件中用户重复导致同一人发送多次
-TARGET_USERS = list(dict.fromkeys(TARGET_USERS))
+# 去重：配置既支持字符串，也支持包含 name 字段的好友对象。
+_seen_target_users = set()
+_deduped_target_users = []
+for _target_user in TARGET_USERS:
+    _target_name = _target_user.get("name", "") if isinstance(_target_user, dict) else _target_user
+    if _target_name and _target_name not in _seen_target_users:
+        _seen_target_users.add(_target_name)
+        _deduped_target_users.append(_target_name)
+TARGET_USERS = _deduped_target_users
 COOKIE_FILE = os.path.join(SHARED_DATA_DIR, "cookie_export.json")
 STATE_FILE = os.path.join(SHARED_DATA_DIR, ".spark_state")
 STREAK_FILE = os.path.join(SHARED_DATA_DIR, ".spark_streak")
 LOG_FILE = os.path.join(SHARED_DATA_DIR, ".spark_log")
 DAYS_CACHE = os.path.join(SHARED_DATA_DIR, ".spark_days_cache")
 DAYS_HISTORY = os.path.join(SHARED_DATA_DIR, ".spark_days_history")  # 按日存档，供趋势图使用
+HISTORY_BACKUP_DIR = os.path.join(SHARED_DATA_DIR, "history_backups")
+HISTORY_LOCK_FILE = os.path.join(SHARED_DATA_DIR, ".spark_days_history.lock")
 CONFIRM_FILE = os.path.join(SHARED_DATA_DIR, ".spark_confirm")
 LOGIN_CHECK_FILE = os.path.join(SHARED_DATA_DIR, ".spark_login_check")
 AVATARS_FILE = os.path.join(SHARED_DATA_DIR, ".spark_avatars")
 LOCK_FILE = os.path.join(SHARED_DATA_DIR, ".spark_lock")
 CHINA_TZ = timezone(timedelta(hours=8))
 _PID = os.getpid()  # 用于日志标记 + 并发锁
+_DATA_WRITE_LOCK = threading.Lock()
+# 当前进程最近一次并发发送结果，供统一引擎汇总前端结果。
+LAST_SEND_RESULTS = {}
 
 # 浏览器模式（可通过 engine.py 覆写为 False 解决反爬）
 HEADLESS = True
 
 # Cookie 实测检查间隔（秒）— 默认 1 小时
 _COOKIE_CHECK_INTERVAL = 3600
+# 抖音聊天页会延迟加载会话和信任验证弹窗；不能用过短等待误判发送失败。
+_CHAT_PAGE_READY_TIMEOUT = 90
+_CHAT_INPUT_READY_TIMEOUT = 45
 
 
 def _acquire_lock(timeout=10):
@@ -148,30 +172,26 @@ def _acquire_lock(timeout=10):
     import time as _time
     waited = 0
     while waited < timeout:
-        if os.path.exists(LOCK_FILE):
-            try:
-                with open(LOCK_FILE, "r") as f:
-                    old_pid = int(f.read().strip())
-                # 检查旧进程是否还在运行
-                os.kill(old_pid, 0)
-                # 旧进程还在，等待
-                _time.sleep(1)
-                waited += 1
-                continue
-            except (ValueError, PermissionError, NotADirectoryError):
-                os.remove(LOCK_FILE)
-            except OSError:
-                # 旧进程不存在，清理锁文件
-                try:
-                    os.remove(LOCK_FILE)
-                except:
-                    pass
         try:
-            with open(LOCK_FILE, "w") as f:
+            fd = os.open(LOCK_FILE, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            with os.fdopen(fd, "w") as f:
                 f.write(str(_PID))
             return True
-        except:
-            pass
+        except FileExistsError:
+            try:
+                with open(LOCK_FILE, "r", encoding="utf-8") as f:
+                    old_pid = int(f.read().strip())
+                os.kill(old_pid, 0)
+            except (ValueError, PermissionError, NotADirectoryError, OSError):
+                try:
+                    os.remove(LOCK_FILE)
+                except OSError:
+                    pass
+            _time.sleep(1)
+            waited += 1
+        except OSError:
+            _time.sleep(1)
+            waited += 1
     return False
 
 
@@ -185,6 +205,104 @@ def _release_lock():
                 os.remove(LOCK_FILE)
     except:
         pass
+
+
+def _atomic_json_write(path, data):
+    """原子写入 JSON，避免进程中断留下 0 字节或半截历史文件。"""
+    temp_path = f"{path}.tmp.{_PID}"
+    with _DATA_WRITE_LOCK:
+        with open(temp_path, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temp_path, path)
+
+
+def _acquire_history_lock(timeout=10):
+    """跨进程串行化历史读改写，避免多线程/多实例互相覆盖。"""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            fd = os.open(HISTORY_LOCK_FILE, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                stream.write(str(_PID))
+            return True
+        except FileExistsError:
+            try:
+                with open(HISTORY_LOCK_FILE, "r", encoding="utf-8") as stream:
+                    old_pid = int(stream.read().strip())
+                os.kill(old_pid, 0)
+            except (ValueError, PermissionError, OSError):
+                try:
+                    os.remove(HISTORY_LOCK_FILE)
+                except OSError:
+                    pass
+            time.sleep(0.05)
+        except OSError:
+            time.sleep(0.05)
+    return False
+
+
+def _release_history_lock():
+    try:
+        if os.path.exists(HISTORY_LOCK_FILE):
+            with open(HISTORY_LOCK_FILE, "r", encoding="utf-8") as stream:
+                if int(stream.read().strip()) == _PID:
+                    os.remove(HISTORY_LOCK_FILE)
+    except (ValueError, OSError):
+        pass
+
+
+def _write_days_history(days):
+    """按日合并历史，并在距离上次备份超过三天时备份旧文件。"""
+    if not isinstance(days, dict) or not days:
+        return False
+    if not _acquire_history_lock():
+        log("⚠️ 历史记录写入锁超时，跳过本次写入")
+        return False
+    try:
+        history = []
+        history_exists = os.path.exists(DAYS_HISTORY)
+        if history_exists:
+            try:
+                with open(DAYS_HISTORY, "r", encoding="utf-8") as stream:
+                    raw = json.load(stream)
+                if isinstance(raw, list):
+                    history = raw
+            except Exception:
+                # 先保留损坏原件，再用当前数据重建，避免损坏继续阻塞自动续火。
+                os.makedirs(HISTORY_BACKUP_DIR, exist_ok=True)
+                corrupt_path = os.path.join(HISTORY_BACKUP_DIR, f"spark_days_history_corrupt_{datetime.now(CHINA_TZ).strftime('%Y%m%d_%H%M%S')}.json")
+                try:
+                    import shutil
+                    shutil.copy2(DAYS_HISTORY, corrupt_path)
+                except OSError:
+                    pass
+                history = []
+
+        today_str = datetime.now(CHINA_TZ).strftime("%Y-%m-%d")
+        found = False
+        for entry in history:
+            if isinstance(entry, dict) and entry.get("date") == today_str:
+                entry["days"] = days
+                found = True
+                break
+        if not found:
+            history.append({"date": today_str, "days": days})
+
+        if history_exists:
+            os.makedirs(HISTORY_BACKUP_DIR, exist_ok=True)
+            backups = [os.path.join(HISTORY_BACKUP_DIR, name) for name in os.listdir(HISTORY_BACKUP_DIR) if name.startswith("spark_days_history_") and name.endswith(".json")]
+            newest_backup = max((os.path.getmtime(item) for item in backups if os.path.isfile(item)), default=0)
+            if not newest_backup or time.time() - newest_backup >= 3 * 24 * 60 * 60:
+                import shutil
+                backup_path = os.path.join(HISTORY_BACKUP_DIR, f"spark_days_history_{datetime.now(CHINA_TZ).strftime('%Y%m%d_%H%M%S')}.json")
+                shutil.copy2(DAYS_HISTORY, backup_path)
+
+        _atomic_json_write(DAYS_HISTORY, history)
+        return True
+    finally:
+        _release_history_lock()
 
 
 # ==== 好友数据模型（备注名 / 抖音号 / 头像 三级匹配）====
@@ -208,6 +326,19 @@ def _strip_invisible(text):
     for ch in ("\u200b", "\u200c", "\u200d", "\ufeff", "\u00a0"):
         text = text.replace(ch, "")
     return unicodedata.normalize("NFC", text)
+
+
+def _clean_chat_display_name(text):
+    """去掉聊天列表拼接到昵称后的火花标记和进度信息。"""
+    cleaned = _strip_invisible((text or "").strip())
+    cleaned = re.sub(r"\s*[🔥]\s*\d+\s*$", "", cleaned)
+    cleaned = re.sub(r"\s*重燃中\s*\d+\s*/\s*\d+\s*$", "", cleaned)
+    return cleaned.strip()
+
+
+def _is_group_chat_title(text):
+    """抖音群聊标题会在末尾显示人数，例如“群名(536)”。"""
+    return bool(re.search(r"\(\s*\d+\s*\)\s*$", _strip_invisible(text or "")))
 
 
 def normalize_friend(user):
@@ -255,7 +386,7 @@ def reload_friends():
 def _rebind_paths():
     """根据 SHARED_DATA_DIR 重新计算全部数据文件路径（engine.py 注入数据目录时调用）。"""
     global _CONFIG_FILE, COOKIE_FILE, STATE_FILE, STREAK_FILE, LOG_FILE
-    global DAYS_CACHE, DAYS_HISTORY, CONFIRM_FILE, LOGIN_CHECK_FILE
+    global DAYS_CACHE, DAYS_HISTORY, HISTORY_BACKUP_DIR, HISTORY_LOCK_FILE, CONFIRM_FILE, LOGIN_CHECK_FILE
     global AVATARS_FILE, LOCK_FILE, AVATAR_DIR
     _CONFIG_FILE = os.path.join(SHARED_DATA_DIR, "spark_config.json")
     COOKIE_FILE = os.path.join(SHARED_DATA_DIR, "cookie_export.json")
@@ -264,6 +395,8 @@ def _rebind_paths():
     LOG_FILE = os.path.join(SHARED_DATA_DIR, ".spark_log")
     DAYS_CACHE = os.path.join(SHARED_DATA_DIR, ".spark_days_cache")
     DAYS_HISTORY = os.path.join(SHARED_DATA_DIR, ".spark_days_history")
+    HISTORY_BACKUP_DIR = os.path.join(SHARED_DATA_DIR, "history_backups")
+    HISTORY_LOCK_FILE = os.path.join(SHARED_DATA_DIR, ".spark_days_history.lock")
     CONFIRM_FILE = os.path.join(SHARED_DATA_DIR, ".spark_confirm")
     LOGIN_CHECK_FILE = os.path.join(SHARED_DATA_DIR, ".spark_login_check")
     AVATARS_FILE = os.path.join(SHARED_DATA_DIR, ".spark_avatars")
@@ -360,21 +493,19 @@ def _save_friend_avatar(page, friend, img_bytes=None, img_src=None):
         return None
     path = _avatar_path_for(friend)
     try:
-        with open(path, "wb") as f:
-            f.write(img_bytes)
+        import base64 as _b64
+        with _DATA_WRITE_LOCK:
+            with open(path, "wb") as f:
+                f.write(img_bytes)
+            avatars = {}
+            if os.path.exists(AVATARS_FILE):
+                with open(AVATARS_FILE, "r", encoding="utf-8") as f:
+                    avatars = json.load(f)
+            avatars[friend[FRIEND_NAME_KEY]] = "data:image/png;base64," + _b64.b64encode(img_bytes).decode("ascii")
+            with open(AVATARS_FILE, "w", encoding="utf-8") as f:
+                json.dump(avatars, f, ensure_ascii=False)
     except Exception:
         return None
-    import base64 as _b64
-    try:
-        avatars = {}
-        if os.path.exists(AVATARS_FILE):
-            with open(AVATARS_FILE, "r", encoding="utf-8") as f:
-                avatars = json.load(f)
-        avatars[friend[FRIEND_NAME_KEY]] = "data:image/png;base64," + _b64.b64encode(img_bytes).decode("ascii")
-        with open(AVATARS_FILE, "w", encoding="utf-8") as f:
-            json.dump(avatars, f, ensure_ascii=False)
-    except Exception:
-        pass
     return path
 
 
@@ -383,6 +514,9 @@ def _get_active_chat_title(page):
     try:
         titles = page.evaluate(
             """() => {
+                const preferred = Array.from(document.querySelectorAll('[class~="RightPanelHeadertitle"]'));
+                const preferredTexts = preferred.map(el => (el.textContent || '').trim()).filter(Boolean);
+                if (preferredTexts.length) return preferredTexts;
                 const minX = window.innerWidth * 0.2;
                 const out = [];
                 document.querySelectorAll('h1,h2,h3,h4,header,div,span,[class*="title"],[class*="name"]').forEach(el => {
@@ -396,10 +530,31 @@ def _get_active_chat_title(page):
         )
         for t in titles or []:
             if t:
-                return t
+                return _clean_chat_display_name(t)
     except Exception:
         pass
     return None
+
+
+def _get_active_chat_kind(page):
+    """返回 friend/group/unknown；群聊人数括号是硬禁止条件。"""
+    try:
+        return page.evaluate(
+            """() => {
+                const headers = Array.from(document.querySelectorAll('[class*="RightPanelHeader"]'));
+                for (const header of headers) {
+                    const r = header.getBoundingClientRect();
+                    if (r.width <= 0 || r.height <= 0) continue;
+                    const text = (header.innerText || header.textContent || '').replace(/\\s+/g, ' ').trim();
+                    if (/\\(\\s*\\d+\\s*\\)\\s*$/.test(text)) return 'group';
+                    if (header.querySelector('.commonConversationIconnoDrag')) return 'group';
+                    if (header.querySelector('.commonIMAvataravatarContainer, [class*="RightPanelHeadertitle"]')) return 'friend';
+                }
+                return 'unknown';
+            }"""
+        ) or "unknown"
+    except Exception:
+        return "unknown"
 
 
 def _get_chat_header_avatar(page):
@@ -408,6 +563,11 @@ def _get_chat_header_avatar(page):
         src = page.evaluate(
             """() => {
                 const minX = window.innerWidth * 0.2;
+                const headerImages = Array.from(document.querySelectorAll('[class*="RightPanelHeader"] img')).filter(img => {
+                    const r = img.getBoundingClientRect();
+                    return img.src && r.width >= 24 && r.width <= 96 && r.height >= 24 && r.height <= 96 && r.x >= minX && r.y < 100;
+                });
+                if (headerImages.length) return headerImages[0].src;
                 let best = null;
                 document.querySelectorAll('img').forEach(img => {
                     const r = img.getBoundingClientRect();
@@ -432,7 +592,7 @@ def _extract_douyin_id_from_text(text):
 
 
 def _extract_douyin_id_via_panel(page):
-    """先读页面文本，再点头像打开资料面板读取「抖音号」。"""
+    """从聊天头像打开的个人页读取「抖音号」，不把聊天页文本当成个人页。"""
     try:
         body = page.locator("body").first.inner_text()[:20000]
     except Exception:
@@ -440,6 +600,55 @@ def _extract_douyin_id_via_panel(page):
     found = _extract_douyin_id_from_text(body)
     if found:
         return found
+
+    original_url = page.url
+    profile_card = page.locator('[data-apm-action="个人页卡片"]').first
+    try:
+        has_profile_card = profile_card.count() > 0 and profile_card.is_visible(timeout=1500)
+    except Exception:
+        has_profile_card = False
+
+    # 抖音聊天页的头像卡片会打开新的个人页标签；优先读取新页的正文。
+    if has_profile_card:
+        popup = None
+        try:
+            with page.context.expect_page(timeout=5000) as page_info:
+                profile_card.click(timeout=5000)
+            popup = page_info.value
+            popup.wait_for_load_state("domcontentloaded", timeout=30000)
+            time.sleep(2)
+            try:
+                body = popup.locator("body").first.inner_text()[:30000]
+            except Exception:
+                body = ""
+            found = _extract_douyin_id_from_text(body)
+            try:
+                popup.close()
+            except Exception:
+                pass
+            if found:
+                return found
+        except Exception:
+            if popup:
+                try:
+                    popup.close()
+                except Exception:
+                    pass
+
+        # 某些版本会在当前标签页打开个人页，读取后回到聊天页。
+        try:
+            time.sleep(2)
+            body = page.locator("body").first.inner_text()[:30000]
+            found = _extract_douyin_id_from_text(body)
+            if page.url != original_url:
+                page.go_back(wait_until="domcontentloaded", timeout=30000)
+                time.sleep(1)
+            if found:
+                return found
+        except Exception:
+            pass
+
+    # 兼容未渲染个人页卡片的旧版页面：点击聊天头部头像，读取弹出的资料面板。
     try:
         clicked = page.evaluate(
             """() => {
@@ -556,6 +765,53 @@ def _click_send_button(page):
     return False
 
 
+def _click_private_search_result(page, keyword):
+    """只点击精确匹配且没有人数括号的好友会话，绝不点击泛化的“发消息”。"""
+    try:
+        result = page.evaluate(
+            """(target) => {
+                const clean = (value) => (value || '')
+                    .replace(/\\u200b|\\u200c|\\u200d|\\ufeff|\\u00a0/g, '')
+                    .replace(/\\s+/g, ' ').trim()
+                    .replace(/\\s*[🔥]\\s*\\d+\\s*$/, '')
+                    .replace(/\\s*重燃中\\s*\\d+\\s*\\/\\s*\\d+\\s*$/, '')
+                    .trim();
+                const isGroup = (value) => /\\(\\s*\\d+\\s*\\)\\s*$/.test(clean(value));
+                const searchItems = Array.from(document.querySelectorAll('[class*="SearchPanelitembox"]'));
+                const searchItem = searchItems.find((candidate) => {
+                    const title = candidate.querySelector('[class*="SearchPanelitemtitle"]');
+                    const titleText = title?.textContent || '';
+                    return clean(titleText) === target && !isGroup(titleText);
+                });
+                if (searchItem) {
+                    const chatButton = searchItem.querySelector('[class*="SearchPanelitemchat_btn"]');
+                    (chatButton || searchItem).click();
+                    return { clicked: true, name: target, source: 'search_panel' };
+                }
+                const rows = Array.from(document.querySelectorAll('[data-e2e="conversation-item"]'));
+                const row = rows.find((candidate) => {
+                    const title = candidate.querySelector('.conversationConversationItemtitle');
+                    const rawName = title?.textContent || '';
+                    const name = clean(rawName);
+                    return name === target && !isGroup(rawName) &&
+                        !candidate.querySelector('.commonConversationIconnoDrag') &&
+                        !!candidate.querySelector('.commonIMAvataravatarContainer');
+                });
+                if (!row) return { clicked: false, reason: 'private_result_not_found' };
+                row.scrollIntoView({ block: 'center' });
+                (row.querySelector('.conversationConversationItemrowArea2') || row).click();
+                return { clicked: true, name: clean(row.querySelector('.conversationConversationItemtitle')?.textContent) || target };
+            }""",
+            keyword,
+        )
+        if result and result.get("clicked"):
+            time.sleep(1.5)
+            return True
+    except Exception:
+        pass
+    return False
+
+
 def _click_result_img(page, index):
     try:
         ok = page.evaluate(
@@ -591,30 +847,45 @@ def _enter_chat_fallback(page):
     return False
 
 
-def _wait_chat_ready(page, timeout=8):
-    try:
-        page.wait_for_selector('[contenteditable="true"]', timeout=timeout * 1000)
-        return True
-    except Exception:
-        return False
+def _wait_chat_ready(page, expected_title="", previous_title="", timeout=_CHAT_INPUT_READY_TIMEOUT):
+    """等待目标会话切换完成，不能只因旧会话输入框存在就判定就绪。"""
+    deadline = time.time() + timeout
+    input_el = page.locator('[contenteditable="true"]').first
+    expected_title = _clean_chat_display_name(expected_title)
+    previous_title = _clean_chat_display_name(previous_title)
+    while time.time() < deadline:
+        _dismiss_trust_dialog(page)
+        try:
+            if input_el.is_visible(timeout=800):
+                # 输入框在旧会话中也会常驻，必须等待聊天顶部标题确认会话已切换。
+                time.sleep(1.5)
+                _dismiss_trust_dialog(page)
+                current_title = _clean_chat_display_name(_get_active_chat_title(page) or "")
+                if not current_title or _is_group_chat_title(current_title):
+                    time.sleep(0.5)
+                    continue
+                if expected_title and current_title == expected_title:
+                    return True
+                if previous_title and current_title != previous_title:
+                    return True
+        except Exception:
+            pass
+        time.sleep(0.5)
+    log(f"  ⚠️ 会话未在 {timeout}s 内切换完成，未发送消息")
+    return False
 
 
 def _search_and_open(page, keyword):
     """搜索关键词并打开会话。"""
     if not _fill_search(page, keyword):
         return False
-    if _click_send_button(page) and _wait_chat_ready(page, 6):
+    # 只能点击精确的好友会话行；不能点击页面上第一个“发消息”按钮。
+    previous_title = _get_active_chat_title(page) or ""
+    if _click_private_search_result(page, keyword) and _wait_chat_ready(
+        page, expected_title=keyword, previous_title=previous_title,
+    ):
         return True
-    try:
-        result = page.locator(f'text={keyword}').first
-        if result.count() > 0:
-            result.click(timeout=3000)
-            time.sleep(1.5)
-    except Exception:
-        pass
-    if _wait_chat_ready(page, 5):
-        return True
-    return _enter_chat_fallback(page) and _wait_chat_ready(page, 5)
+    return False
 
 
 def _search_and_open_by_avatar(page, friend, stored_path):
@@ -647,43 +918,23 @@ def _search_and_open_by_avatar(page, friend, stored_path):
         log(f"  🖼️ 头像匹配未命中（最佳距离 {best_dist}）")
         return False
     log(f"  🖼️ 头像匹配命中候选（距离 {best_dist}）")
+    previous_title = _get_active_chat_title(page) or ""
     if _click_result_img(page, best.get("index")):
-        if _wait_chat_ready(page, 6):
+        if _wait_chat_ready(page, expected_title=friend[FRIEND_NAME_KEY], previous_title=previous_title):
             return True
-    return _enter_chat_fallback(page) and _wait_chat_ready(page, 5)
+    return _enter_chat_fallback(page) and _wait_chat_ready(
+        page, expected_title=friend[FRIEND_NAME_KEY], previous_title=previous_title,
+    )
 
 
 def _verify_chat_target(page, friend, title):
-    """校验当前聊天窗口属于目标好友；标题变化时用头像二次确认。"""
+    """校验当前聊天窗口属于目标好友；群聊或无法判定的窗口一律禁止发送。"""
     name = friend[FRIEND_NAME_KEY]
+    if _is_group_chat_title(title) or _get_active_chat_kind(page) == "group":
+        log(f"  ⛔ 检测到群聊窗口「{title or name}」，禁止发送")
+        return False, name
     if title and name and title == name:
         return True, title
-    if title and name and (name in title or title in name):
-        return True, title
-    # 标题不同 → 用历史头像比对，防止误发
-    src, img_bytes = _get_chat_header_avatar(page)
-    if img_bytes:
-        stored = None
-        cand_name = friend.get(FRIEND_AVATAR_KEY) or ""
-        candidates = [cand_name, os.path.basename(_avatar_path_for(friend))]
-        for cand in candidates:
-            if not cand:
-                continue
-            p = os.path.join(AVATAR_DIR, cand)
-            if os.path.exists(p):
-                stored = p
-                break
-        if stored:
-            try:
-                with open(stored, "rb") as f:
-                    stored_bytes = f.read()
-                dh1 = _dhash_of_bytes(page, stored_bytes)
-                dh2 = _dhash_of_bytes(page, img_bytes)
-                if _dhash_distance(dh1, dh2) <= _AVATAR_MATCH_THRESHOLD:
-                    log(f"  🖼️ 头像匹配成功（标题已变更为「{title}」）")
-                    return True, (title or name)
-            except Exception:
-                pass
     return False, name
 
 
@@ -730,7 +981,7 @@ def _migrate_cache_key(path, field, old_name, new_name):
         pass
 
 
-def update_friend_in_config(old_name, new_name=None, douyin_id=None, avatar_file=None):
+def _update_friend_in_config_unlocked(old_name, new_name=None, douyin_id=None, avatar_file=None):
     """更新 spark_config.json 中的好友字段；成功后同步全局列表并迁移缓存键。"""
     try:
         if not os.path.exists(_CONFIG_FILE):
@@ -773,6 +1024,11 @@ def update_friend_in_config(old_name, new_name=None, douyin_id=None, avatar_file
         return False
 
 
+def update_friend_in_config(old_name, new_name=None, douyin_id=None, avatar_file=None):
+    with _DATA_WRITE_LOCK:
+        return _update_friend_in_config_unlocked(old_name, new_name, douyin_id, avatar_file)
+
+
 def send_to_friend(page, friend, msg):
     """多层级定位并发送：
     1) 按备注名搜索；2) 按抖音号搜索；3) 头像匹配搜索结果。
@@ -803,7 +1059,7 @@ def send_to_friend(page, friend, msg):
         if not ok:
             continue
 
-        title = _get_active_chat_title(page)
+        title = _clean_chat_display_name(_get_active_chat_title(page) or "")
         verified, new_name = _verify_chat_target(page, friend, title)
         if not verified:
             log(f"  ❌ [{kind}] 当前窗口不是「{name}」，跳过以避免误发")
@@ -821,11 +1077,9 @@ def send_to_friend(page, friend, msg):
             if saved_path:
                 saved_file = os.path.basename(saved_path)
                 log(f"  📸 头像已保存: {saved_file}")
+        # 抖音号识别只在“识别好友”操作中执行；发送流程不点击头像，
+        # 保证发送成功后的截图仍然停留在刚刚校验过的私聊窗口。
         found_id = ""
-        if not douyin_id:
-            found_id = _extract_douyin_id_via_panel(page)
-            if found_id:
-                log(f"  🆔 识别到抖音号: {found_id}")
         if new_name != name or found_id or saved_file:
             update_friend_in_config(
                 old_name=name,
@@ -835,7 +1089,206 @@ def send_to_friend(page, friend, msg):
             )
         return {"ok": True, "name": new_name, "douyin_id": found_id or douyin_id}
 
-    return {"ok": False, "name": name, "douyin_id": douyin_id}
+    return {"ok": False, "name": name, "douyin_id": douyin_id, "error": "未找到匹配的私聊会话或当前窗口校验未通过"}
+
+
+def _save_spark_screenshot(page, display_name, shot_time):
+    """把已校验私聊窗口原子保存到共享数据目录，避免半截 PNG。"""
+    ss_dir = os.path.join(SHARED_DATA_DIR, "screenshots")
+    os.makedirs(ss_dir, exist_ok=True)
+    safe = re.sub(r'[\\/:*?"<>|]', "_", display_name).strip() or "friend"
+    final_path = os.path.join(ss_dir, f"{shot_time.strftime('%Y-%m-%d')}_{safe}.png")
+    temp_path = final_path + ".tmp.png"
+    try:
+        page.screenshot(path=temp_path, full_page=False)
+        if not os.path.isfile(temp_path) or os.path.getsize(temp_path) <= 0:
+            return None
+        os.replace(temp_path, final_path)
+        return final_path
+    except Exception as e:
+        log(f"  ⚠️ 截图保存失败: {e}")
+        try:
+            if os.path.exists(temp_path):
+                os.remove(temp_path)
+        except OSError:
+            pass
+        return None
+
+
+def _send_friend_worker(friend, msg, cookies, shot_time):
+    """单个好友独立浏览器会话；每个 worker 只允许操作一个私聊。"""
+    browser = None
+    playwright_ctx = None
+    name = friend.get(FRIEND_NAME_KEY, "")
+    try:
+        playwright_ctx = sync_playwright()
+        p = playwright_ctx.__enter__()
+        launch_kwargs = {"headless": HEADLESS}
+        if CHROMIUM_EXECUTABLE:
+            launch_kwargs["executable_path"] = CHROMIUM_EXECUTABLE
+        browser = p.chromium.launch(**launch_kwargs)
+        context = browser.new_context(
+            viewport={"width": 1440, "height": 900},
+            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/148.0.0.0 Safari/537.36",
+        )
+        context.add_cookies(cookies)
+        page = context.new_page()
+        page.goto("https://www.douyin.com/chat", wait_until="domcontentloaded", timeout=120000)
+        if not _wait_until_page_ready(page, timeout=_CHAT_PAGE_READY_TIMEOUT):
+            return {"ok": False, "name": name, "douyin_id": "", "error": "聊天页加载超时，未执行发送"}
+        if _is_memory_error_page(page):
+            return {"ok": False, "name": name, "douyin_id": "", "memoryError": True, "error": "浏览器提示 Out of memory"}
+        _dismiss_trust_dialog(page)
+        _raise_if_captcha(page)
+        result = send_to_friend(page, friend, msg)
+        if result.get("ok"):
+            final_name = result.get("name") or name
+            shot = _save_spark_screenshot(page, final_name, shot_time)
+            result["screenshot"] = shot
+            if shot:
+                log(f"  📸 火花截图已保存: {os.path.basename(shot)}")
+        return result
+    except LoginExpiredException:
+        raise
+    except RiskVerificationRequired:
+        raise
+    except Exception as e:
+        log(f"  ❌ 「{name}」worker 异常: {e}")
+        error_text = str(e)
+        return {"ok": False, "name": name, "douyin_id": "", "memoryError": _is_memory_error_text(error_text), "error": error_text}
+    finally:
+        try:
+            if browser:
+                browser.close()
+        except Exception:
+            pass
+        if playwright_ctx is not None:
+            try:
+                playwright_ctx.__exit__(None, None, None)
+            except Exception:
+                pass
+
+
+def _is_memory_error_text(text):
+    normalized = str(text or "").lower().replace("_", " ").replace("-", " ")
+    return any(marker in normalized for marker in (
+        "out of memory", "not enough memory", "memoryerror", "err oom", "oom",
+        "内存不足", "内存溢出", "内存不够",
+    ))
+
+
+def _is_memory_error_page(page):
+    try:
+        title = page.title() or ""
+    except Exception:
+        title = ""
+    try:
+        body = page.locator("body").first.inner_text(timeout=1000)[:3000]
+    except Exception:
+        body = ""
+    return _is_memory_error_text(f"{title}\n{body}")
+
+
+def _run_spark_session_parallel(force=False):
+    """最多 8 个独立浏览器并发；检测内存提示后本轮降至 2/1 个并发。"""
+    global LAST_SEND_RESULTS
+    LAST_SEND_RESULTS = {}
+    now = datetime.now(CHINA_TZ)
+    msg_template = "[Auto]火花火花！{time}"
+    try:
+        if os.path.exists(_CONFIG_FILE):
+            with open(_CONFIG_FILE, "r", encoding="utf-8") as f:
+                cfg = json.load(f)
+            msg_template = cfg.get("message_template") or msg_template
+    except Exception:
+        pass
+    msg = msg_template.replace("{time}", now.strftime("%Y-%m-%d %H:%M:%S"))
+    with open(COOKIE_FILE, "r", encoding="utf-8") as f:
+        cookies = normalize_cookies(json.load(f), ".douyin.com")
+
+    friends = []
+    seen = set()
+    selected_names = set(TARGET_USERS)
+    for friend in TARGET_FRIENDS:
+        name = friend.get(FRIEND_NAME_KEY, "")
+        if name and name in selected_names and name not in seen:
+            seen.add(name)
+            friends.append(dict(friend))
+    log(f"🚀 并发续火花启动: {len(friends)} 人，初始最大 8 线程")
+    if not friends:
+        return False
+
+    result_by_name = {}
+    pending = list(friends)
+    workers = min(8, len(pending))
+    retried_after_memory = set()
+    while pending:
+        batch = pending[:workers]
+        pending = pending[workers:]
+        memory_detected = False
+        memory_retry = []
+        log(f"🚀 本批次启动 {len(batch)} 个浏览器，并发 {workers}")
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="spark") as pool:
+            futures = {pool.submit(_send_friend_worker, friend, msg, cookies, now): friend for friend in batch}
+            for future in as_completed(futures):
+                friend = futures[future]
+                name = friend.get(FRIEND_NAME_KEY, "")
+                try:
+                    result = future.result()
+                except LoginExpiredException:
+                    raise
+                except RiskVerificationRequired:
+                    raise
+                except Exception as e:
+                    log(f"❌ 「{name}」发送异常: {e}")
+                    result = {"ok": False, "name": name, "memoryError": _is_memory_error_text(e)}
+                if result.get("ok"):
+                    result_by_name[name] = True
+                    log(f"✅ 「{result.get('name') or name}」发送成功")
+                else:
+                    result_by_name[name] = False
+                    if result.get("memoryError"):
+                        memory_detected = True
+                        if name not in retried_after_memory:
+                            retried_after_memory.add(name)
+                            memory_retry.append(friend)
+                        log(f"⚠️ 「{name}」检测到浏览器内存不足，本轮降低并发")
+                    else:
+                        log(f"❌ 「{name}」发送失败，未写入消息")
+        if memory_detected:
+            next_workers = 1 if workers <= 2 else 2
+            if workers != next_workers:
+                workers = next_workers
+                log(f"⚠️ 检测到 Out of memory，后续任务并发降至 {workers}")
+            pending = memory_retry + pending
+    all_ok = all(result_by_name.get(friend.get(FRIEND_NAME_KEY, ""), False) for friend in friends)
+    LAST_SEND_RESULTS = dict(result_by_name)
+    try:
+        _update_spark_days()
+    except Exception as e:
+        log(f"⚠️ 并发发送后刷新火花天数失败: {e}")
+    _record_days_history_from_cache()
+    return all_ok
+
+
+def _record_days_history_from_cache():
+    """仅将当天实际刷新过的火花缓存补写到历史记录。"""
+    if not os.path.exists(DAYS_CACHE):
+        return
+    try:
+        with open(DAYS_CACHE, "r", encoding="utf-8") as f:
+            cache = json.load(f)
+        days = cache.get("days", {}) if isinstance(cache, dict) else {}
+        if not isinstance(days, dict) or not days:
+            return
+        updated_at = cache.get("updated_at", "") if isinstance(cache, dict) else ""
+        today = datetime.now(CHINA_TZ).strftime("%Y-%m-%d")
+        if not isinstance(updated_at, str) or not updated_at.startswith(today):
+            log("⏭️ 火花缓存不是今日刷新，跳过补写历史")
+            return
+        _write_days_history(days)
+    except Exception as e:
+        log(f"⚠️ 从缓存补写历史记录失败: {e}")
 
 
 def identify_friend(keyword):
@@ -860,15 +1313,12 @@ def identify_friend(keyword):
         )
         context.add_cookies(cookies)
         page = context.new_page()
-        page.goto("https://www.douyin.com/", wait_until="domcontentloaded", timeout=60000)
-        time.sleep(3)
-        _dismiss_trust_dialog(page)
         page.goto("https://www.douyin.com/chat", wait_until="domcontentloaded", timeout=120000)
-        time.sleep(5)
-        _dismiss_trust_dialog(page)
+        _wait_until_page_ready(page)
+        _raise_if_captcha(page)
         if not _search_and_open(page, keyword):
             return {**result, "error": "搜索不到该好友"}
-        title = _get_active_chat_title(page) or keyword
+        title = _clean_chat_display_name(_get_active_chat_title(page) or keyword)
         douyin_id = _extract_douyin_id_via_panel(page)
         src, img_bytes = _get_chat_header_avatar(page)
         saved_file = ""
@@ -899,20 +1349,80 @@ def identify_friend(keyword):
                 pass
 
 
-def _check_login_status_playwright():
-    """用 Playwright 实测 Cookie 是否有效"""
+def identify_self():
+    """打开个人页，识别当前账户的抖音号、头像和名称。"""
+    if not os.path.exists(COOKIE_FILE):
+        return {"success": False, "error": "Cookie 文件不存在"}
+    result = {"success": False, "name": "", "douyin_id": "", "avatar_file": ""}
+    playwright_context = None
+    browser = None
+    try:
+        with open(COOKIE_FILE, "r", encoding="utf-8") as f:
+            cookies = normalize_cookies(json.load(f), ".douyin.com")
+        playwright_context = sync_playwright()
+        p = playwright_context.__enter__()
+        launch_kwargs = {"headless": HEADLESS}
+        if CHROMIUM_EXECUTABLE:
+            launch_kwargs["executable_path"] = CHROMIUM_EXECUTABLE
+        browser = p.chromium.launch(**launch_kwargs)
+        context = browser.new_context(viewport={"width": 1440, "height": 900}, user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/148.0.0.0 Safari/537.36")
+        context.add_cookies(cookies)
+        page = context.new_page()
+        page.goto("https://www.douyin.com/user/self", wait_until="domcontentloaded", timeout=120000)
+        _wait_until_page_ready(page, selectors=['body', 'main', 'h1'])
+        body = page.locator("body").first.inner_text()[:30000]
+        douyin_id = _extract_douyin_id_from_text(body)
+        if not douyin_id:
+            douyin_id = page.locator('[data-e2e*="user-id"], [class*="user-id"], [class*="抖音号"]').first.inner_text(timeout=2000).strip()
+            douyin_id = _extract_douyin_id_from_text("抖音号 " + douyin_id) or douyin_id
+        name = ""
+        for selector in ['h1', '[data-e2e="user-info-name"]', '[class*="user-info"] [class*="name"]']:
+            try:
+                candidate = page.locator(selector).first.inner_text(timeout=1500).strip()
+                if candidate and len(candidate) <= 80 and "抖音号" not in candidate:
+                    name = candidate
+                    break
+            except Exception:
+                pass
+        if not name:
+            name = (page.title() or "").replace(" - 抖音", "").strip()
+        avatar_src = page.locator('img[src*="douyinpic"], img[alt*="头像"], img').first.get_attribute("src")
+        avatar_file = ""
+        if avatar_src:
+            saved = _save_friend_avatar(page, {FRIEND_NAME_KEY: name or "self"}, img_src=avatar_src)
+            if saved:
+                avatar_file = os.path.basename(saved)
+        return {"success": bool(name or douyin_id), "name": name, "douyin_id": douyin_id, "avatar_file": avatar_file}
+    except LoginExpiredException:
+        return {**result, "error": "Cookie 已过期"}
+    except Exception as e:
+        return {**result, "error": str(e)}
+    finally:
+        if browser is not None:
+            try: browser.close()
+            except Exception: pass
+        if playwright_context is not None:
+            try: playwright_context.__exit__(None, None, None)
+            except Exception: pass
+
+
+def _check_login_status_playwright_detail():
+    """实测 Cookie 状态；仅页面明确要求登录时才确认 valid=False。"""
     try:
         with open(COOKIE_FILE, "r", encoding="utf-8") as f:
             raw = json.load(f)
         cookies = normalize_cookies(raw, ".douyin.com")
-    except:
-        return False
+    except Exception as e:
+        return {"valid": False, "confirmed": True, "error": f"Cookie 文件无法读取: {e}"}
+    if not cookies:
+        return {"valid": False, "confirmed": True, "error": "Cookie 文件中没有可用条目"}
 
     # 并发锁：避免多个检测实例同时开浏览器
     if not _acquire_lock():
         log("⚠️ 已有浏览器在运行，登录检测跳过")
-        return True  # 乐观假设有效，避免阻塞
+        return {"valid": None, "confirmed": False, "error": "已有浏览器在运行"}
 
+    browser = None
     try:
         with sync_playwright() as p:
             # 登录检测始终用 headless，不与用户手动登录的浏览器冲突
@@ -923,8 +1433,8 @@ def _check_login_status_playwright():
             context = browser.new_context(viewport={"width": 1440, "height": 900})
             context.add_cookies(cookies)
             page = context.new_page()
-            page.goto("https://www.douyin.com/", wait_until="domcontentloaded", timeout=30000)
-            time.sleep(5)  # 等待足够时间让登录弹窗渲染
+            page.goto("https://www.douyin.com/chat", wait_until="domcontentloaded", timeout=30000)
+            _wait_until_page_ready(page, timeout=60)
 
             # 登录状态检测（抖音通常弹窗而非跳转 URL）
             logged_in = True
@@ -953,12 +1463,24 @@ def _check_login_status_playwright():
                 except:
                     pass
 
-            browser.close()
-            return logged_in
-    except:
-        return False
+            return {"valid": logged_in, "confirmed": True}
+    except Exception as e:
+        # 网络波动、浏览器启动失败等不等于 Cookie 失效，绝不能据此把用户赶回登录页。
+        log(f"⚠️ 登录实测未完成，保留当前登录状态: {e}")
+        return {"valid": None, "confirmed": False, "error": str(e)}
     finally:
+        if browser is not None:
+            try:
+                browser.close()
+            except Exception:
+                pass
         _release_lock()
+
+
+def _check_login_status_playwright():
+    """兼容旧调用：检测不确定时保守地维持现有登录态。"""
+    status = _check_login_status_playwright_detail()
+    return status.get("valid") is not False
 
 
 def _invalidate_login_cache():
@@ -971,7 +1493,7 @@ def _invalidate_login_cache():
 
 
 def get_cookie_valid_status():
-    """返回 Cookie 有效性状态（缓存最多 1 小时）"""
+    """返回 Cookie 有效性状态（缓存最多 1 小时，网络异常不判定为失效）。"""
     now = datetime.now(CHINA_TZ)
     if os.path.exists(LOGIN_CHECK_FILE):
         try:
@@ -979,18 +1501,29 @@ def get_cookie_valid_status():
                 st = json.load(f)
             last = datetime.fromisoformat(st.get("checked_at", "2000-01-01"))
             if (now - last).total_seconds() < _COOKIE_CHECK_INTERVAL:
-                return st  # 缓存有效
+                if st.get("valid") is True or st.get("confirmed") is True:
+                    return st
         except:
             pass
-    # 实测
-    valid = _check_login_status_playwright()
-    result = {
-        "valid": valid,
-        "checked_at": now.isoformat(),
-    }
+    # 实测：只有明确出现登录页或 Cookie 文件不可用时才标记失效。
+    checked = _check_login_status_playwright_detail()
+    if checked.get("valid") is None:
+        result = {
+            "valid": True,
+            "confirmed": False,
+            "checked_at": now.isoformat(),
+            "error": checked.get("error", "登录实测未完成"),
+        }
+    else:
+        result = {
+            "valid": checked.get("valid") is True,
+            "confirmed": True,
+            "checked_at": now.isoformat(),
+        }
+        if checked.get("error"):
+            result["error"] = checked["error"]
     os.makedirs(os.path.dirname(LOGIN_CHECK_FILE), exist_ok=True)
-    with open(LOGIN_CHECK_FILE, "w", encoding="utf-8") as f:
-        json.dump(result, f)
+    _atomic_json_write(LOGIN_CHECK_FILE, result)
     return result
 
 # 北京时间窗口（小时）- 从配置文件读取，默认全天
@@ -1091,6 +1624,8 @@ def normalize_cookies(raw_data, target_domain):
     cookies = []
     if isinstance(raw_data, list):
         for c in raw_data:
+            if not isinstance(c, dict):
+                continue
             name = c.get("name", "")
             if not name:
                 continue
@@ -1112,7 +1647,7 @@ def normalize_cookies(raw_data, target_domain):
                 "no_restriction": "None", "strict": "Strict",
                 "lax": "Lax", "Strict": "Strict", "Lax": "Lax", "None": "None",
             }
-            if same_site in same_site_map:
+            if isinstance(same_site, str) and same_site in same_site_map:
                 cookie["sameSite"] = same_site_map[same_site]
             cookies.append(cookie)
     return cookies
@@ -1159,6 +1694,102 @@ def _dismiss_trust_dialog(page):
     except Exception:
         pass
     return False
+
+
+def _wait_until_page_ready(page, selectors=None, timeout=_CHAT_PAGE_READY_TIMEOUT):
+    """等待页面加载完成、主界面出现，再处理延迟挂载的弹窗。"""
+    try:
+        # 抖音会保留长连接，等待完整 load 可能一直不返回；以 DOM 就绪和界面稳定为准。
+        page.wait_for_load_state("domcontentloaded", timeout=min(timeout, 15) * 1000)
+    except Exception:
+        pass
+    selectors = selectors or [
+        'input[placeholder*="搜索"]', 'input[class*="search"]',
+        '[contenteditable="true"]', '.chat-container', '[class*="conversation"]',
+    ]
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        for selector in selectors:
+            try:
+                if page.locator(selector).first.is_visible(timeout=300):
+                    time.sleep(2)
+                    for _ in range(3):
+                        _dismiss_trust_dialog(page)
+                        time.sleep(0.8)
+                    # 弹窗关闭后确认主界面没有在加载过程中消失。
+                    if page.locator(selector).first.is_visible(timeout=800):
+                        return True
+            except Exception:
+                continue
+        time.sleep(0.5)
+    time.sleep(2)
+    for _ in range(3):
+        _dismiss_trust_dialog(page)
+        time.sleep(0.8)
+    return False
+
+
+def _is_captcha_interstitial(page):
+    """检测风控验证码中转页，避免继续操作聊天页面。"""
+    try:
+        title = (page.title() or "").strip()
+    except Exception:
+        title = ""
+    try:
+        body = page.locator("body").first.inner_text(timeout=1000)[:3000]
+    except Exception:
+        body = ""
+    return "验证码中转页" in title or "验证码中转页" in body
+
+
+def _raise_if_captcha(page):
+    if _is_captcha_interstitial(page):
+        log("⚠️ 检测到验证码中转页，暂停本次操作，等待人工验证")
+        raise RiskVerificationRequired("检测到验证码中转页")
+
+
+def wait_for_risk_verification():
+    """打开可见抖音浏览器，直到验证码中转页消失后自动关闭。"""
+    if not os.path.exists(COOKIE_FILE):
+        return {"success": False, "error": "Cookie 文件不存在"}
+    playwright_context = None
+    browser = None
+    try:
+        with open(COOKIE_FILE, "r", encoding="utf-8") as f:
+            cookies = normalize_cookies(json.load(f), ".douyin.com")
+        playwright_context = sync_playwright()
+        p = playwright_context.__enter__()
+        launch_kwargs = {"headless": False}
+        if CHROMIUM_EXECUTABLE:
+            launch_kwargs["executable_path"] = CHROMIUM_EXECUTABLE
+        browser = p.chromium.launch(**launch_kwargs)
+        context = browser.new_context(viewport={"width": 1440, "height": 900})
+        context.add_cookies(cookies)
+        page = context.new_page()
+        page.goto("https://www.douyin.com/", wait_until="domcontentloaded", timeout=120000)
+        time.sleep(3)
+        deadline = time.time() + 600
+        while time.time() < deadline:
+            if not _is_captcha_interstitial(page):
+                try:
+                    refreshed = context.cookies()
+                    if len(refreshed) >= 5:
+                        with open(COOKIE_FILE, "w", encoding="utf-8") as f:
+                            json.dump(refreshed, f, ensure_ascii=False, indent=2)
+                except Exception:
+                    pass
+                return {"success": True, "verified": True}
+            time.sleep(2)
+        return {"success": False, "verified": False, "error": "验证码验证超时"}
+    except Exception as e:
+        return {"success": False, "verified": False, "error": str(e)}
+    finally:
+        if browser is not None:
+            try: browser.close()
+            except Exception: pass
+        if playwright_context is not None:
+            try: playwright_context.__exit__(None, None, None)
+            except Exception: pass
 
 
 def _clean_text(text):
@@ -1476,28 +2107,12 @@ def send_messages():
 
         # 1. 先访问主页建立 Cookie/Session，再跳转聊天页
         log("🌐 正在打开 douyin.com...")
-        page.goto("https://www.douyin.com/", wait_until="domcontentloaded", timeout=60000)
-        time.sleep(3)
-        _dismiss_trust_dialog(page)
-
-        # === 主页登录过期检测（提前拦截，避免浪费时间）===
-        try:
-            body_text = page.locator('body').first.inner_text()[:500]
-            if '登录后' in body_text or '扫码登录' in body_text or '登录过期' in body_text:
-                log("🔒 Cookie 已过期！检测到页面登录提示，请重新登录")
-                _invalidate_login_cache()
-                raise LoginExpiredException("Cookie 已过期")
-        except LoginExpiredException:
-            raise
-        except Exception:
-            pass
-
-        log(f"✅ 主页加载完成 ({time.time()-t0:.1f}s)")
-
-        log("🌐 跳转到 douyin.com/chat...")
+        log("🌐 正在打开 douyin.com/chat...")
         page.goto("https://www.douyin.com/chat", wait_until="domcontentloaded", timeout=120000)
-        log(f"✅ 聊天页面加载完成 ({time.time()-t0:.1f}s)")
-        time.sleep(5)
+        log(f"✅ 聊天页面加载完成 ({time.time()-t0:.1f}s)，等待页面组件就绪")
+        _wait_until_page_ready(page)
+        log(f"✅ 页面组件已就绪 ({time.time()-t0:.1f}s)，已完成弹窗检查")
+        _raise_if_captcha(page)
 
         # === 登录过期检测 ===
         try:
@@ -1519,8 +2134,11 @@ def send_messages():
             log(f"⚠️ 聊天界面等待超时，继续... ({time.time()-t0:.1f}s)")
         time.sleep(3)
 
-        # 3. 关闭信任登录弹窗（如果存在）
-        _dismiss_trust_dialog(page)
+        # 3. 页面稳定后再次关闭延迟出现的信任登录弹窗
+        for _ in range(2):
+            _dismiss_trust_dialog(page)
+            time.sleep(0.8)
+        _raise_if_captcha(page)
         # 抓取头像
         _scrape_avatars(page)
         time.sleep(1)
@@ -1566,94 +2184,141 @@ def send_messages():
     return all_ok
 
 
+def _collect_conversation_rows(page, max_scrolls=24):
+    """收集会话列表的可见行，并滚动虚拟列表以取全量会话。"""
+    rows_by_key = {}
+    for _ in range(max_scrolls):
+        rows = page.evaluate("""() => {
+            const candidates = Array.from(document.querySelectorAll(
+                '[data-e2e="conversation-item"], [class*="conversationConversationItem"]'
+            ));
+            const output = [];
+            const seen = new Set();
+            for (const row of candidates) {
+                const rect = row.getBoundingClientRect();
+                if (rect.width <= 0 || rect.height <= 0) continue;
+                const titleNode = row.querySelector('[class*="conversationConversationItemtitle"]');
+                const title = (titleNode?.textContent || '').trim();
+                const text = (row.innerText || row.textContent || '').trim();
+                if (!title || !text || text.length > 500) continue;
+                const key = title + '\\n' + text;
+                if (!seen.has(key)) {
+                    seen.add(key);
+                    output.push({ title, text });
+                }
+            }
+            return output;
+        }""") or []
+        for row in rows:
+            if isinstance(row, dict):
+                key = f"{row.get('title', '')}\n{row.get('text', '')}"
+                if key.strip():
+                    rows_by_key[key] = row
+
+        moved = page.evaluate("""() => {
+            const seed = document.querySelector(
+                '[data-e2e="conversation-item"], [class*="conversationConversationItem"]'
+            );
+            if (!seed) return false;
+            let node = seed.parentElement;
+            while (node && node !== document.body) {
+                const style = getComputedStyle(node);
+                if (/(auto|scroll)/.test(style.overflowY) && node.scrollHeight > node.clientHeight + 8) {
+                    const before = node.scrollTop;
+                    node.scrollTop = Math.min(node.scrollTop + Math.max(120, node.clientHeight * 0.8), node.scrollHeight);
+                    return node.scrollTop > before + 1;
+                }
+                node = node.parentElement;
+            }
+            return false;
+        }""")
+        if not moved:
+            break
+        time.sleep(0.2)
+    return list(rows_by_key.values())
+
+
+def _valid_spark_day(value):
+    return isinstance(value, int) and 1 <= value <= 999
+
+
 def _scrape_spark_days(page, expand_list=True):
-    """从当前页面（已在私信列表）提取火花天数并缓存"""
-    import re
-    # 展开会话列表以便看到所有用户的聊天
+    """从私信会话行的火花标记提取天数，并保留未加载好友的上次有效值。"""
     if expand_list:
         _open_session_list(page)
         time.sleep(1)
-    sessions = page.evaluate("""() => {
-        const items = [];
-        const sel = 'div, span, a, li';
-        const els = document.querySelectorAll(sel);
-        els.forEach(el => {
-            const t = el.textContent.trim();
-            if (t.length > 0 && t.length < 300) items.push(t);
-        });
-        return items;
-    }""")
-    result = {}
-    for user in TARGET_USERS:
-        for text in sessions:
-            if user not in text:
-                continue
-            m = re.search(re.escape(user) + r'\s+(\d+)\D', text)
-            if m:
-                days = int(m.group(1))
-                if 1 <= days <= 999:
-                    result[user] = days
-                    break
-            parts = text.split(user, 1)
-            if len(parts) > 1:
-                m2 = re.search(r'(\d+)', parts[1][:30])
-                if m2:
-                    days = int(m2.group(1))
-                    if 1 <= days <= 999:
-                        result[user] = days
-                        break
-    if result:
-        # 更新缓存，同时记录旧值作为 prev_days
-        old_days = {}
-        if os.path.exists(DAYS_CACHE):
-            try:
-                with open(DAYS_CACHE, "r", encoding="utf-8") as f:
-                    old_days = json.load(f).get("days", {})
-            except:
-                pass
-        # 如果值有变化（增加），把旧值存为 prev_days
-        prev_days = None
-        for k in result:
-            if result[k] != old_days.get(k, 0):
-                prev_days = old_days
-                break
-        cache_data = {
-            "updated_at": datetime.now(CHINA_TZ).isoformat(),
-            "days": result,
-        }
-        if prev_days:
-            cache_data["prev_days"] = prev_days
-        elif "prev_days" in old_days:
-            # 值没变则保留历史 prev_days
-            cache_data["prev_days"] = old_days["prev_days"]
-        with open(DAYS_CACHE, "w", encoding="utf-8") as f:
-            json.dump(cache_data, f, ensure_ascii=False, indent=2)
-        log(f"🔥 火花天数: {', '.join(f'{k}={v}' for k,v in result.items())}")
 
-        # 追加到历史记录文件（按日归档，供趋势图使用）
+    result = {}
+    for row in _collect_conversation_rows(page):
+        title = _clean_chat_display_name(row.get("title", ""))
+        if title not in TARGET_USERS or _is_group_chat_title(row.get("title", "")):
+            continue
+        # 仅接受会话行中的火花标记，避免把时间、未读数或消息内容误识别为天数。
+        marker = re.search(r"🔥\s*(\d{1,3})(?:\s*天)?", row.get("text", ""))
+        if not marker:
+            continue
+        days = int(marker.group(1))
+        if _valid_spark_day(days):
+            result[title] = days
+
+    if not result:
+        log("⚠️ 未在会话列表中识别到火花标记，保留现有缓存")
+        return False
+
+    old_cache = {}
+    if os.path.exists(DAYS_CACHE):
         try:
-            today_str = datetime.now(CHINA_TZ).strftime("%Y-%m-%d")
-            history = []
-            if os.path.exists(DAYS_HISTORY):
-                with open(DAYS_HISTORY, "r", encoding="utf-8") as f:
-                    history = json.load(f)
-            # 同一天覆盖，避免重复记录
-            found = False
-            for entry in history:
-                if entry.get("date") == today_str:
-                    entry["days"] = result
-                    found = True
-                    break
-            if not found:
-                history.append({"date": today_str, "days": result})
-            with open(DAYS_HISTORY, "w", encoding="utf-8") as f:
-                json.dump(history, f, ensure_ascii=False, indent=2)
-        except Exception as ex:
-            log(f"⚠️ 写入历史记录失败: {ex}")
+            with open(DAYS_CACHE, "r", encoding="utf-8") as f:
+                loaded = json.load(f)
+            if isinstance(loaded, dict):
+                old_cache = loaded
+        except Exception:
+            pass
+    raw_old_days = old_cache.get("days", {})
+    raw_prev_days = old_cache.get("prev_days", {})
+    if not isinstance(raw_old_days, dict):
+        raw_old_days = {}
+    if not isinstance(raw_prev_days, dict):
+        raw_prev_days = {}
+    previous_days = {
+        user: raw_prev_days[user]
+        for user in TARGET_USERS
+        if _valid_spark_day(raw_prev_days.get(user))
+    }
+
+    # 会话列表是虚拟滚动组件，偶发漏行不能清空已有好友数据。
+    old_days = {}
+    for user in TARGET_USERS:
+        if _valid_spark_day(raw_old_days.get(user)):
+            old_days[user] = raw_old_days[user]
+        elif user in previous_days:
+            old_days[user] = previous_days[user]
+    merged_days = dict(old_days)
+    merged_days.update(result)
+
+    cache_data = {
+        "updated_at": datetime.now(CHINA_TZ).isoformat(),
+        "days": merged_days,
+    }
+    if merged_days != old_days:
+        cache_data["prev_days"] = old_days
+    elif previous_days:
+        cache_data["prev_days"] = previous_days
+    _atomic_json_write(DAYS_CACHE, cache_data)
+
+    retained = [user for user in old_days if user not in result]
+    log(f"🔥 火花天数: {', '.join(f'{k}={v}' for k, v in result.items())}")
+    if retained:
+        log(f"📌 会话未加载，保留上次有效天数: {', '.join(retained)}")
+    try:
+        _write_days_history(merged_days)
+    except Exception as ex:
+        log(f"⚠️ 写入历史记录失败: {ex}")
+    return True
 
 
 def _scrape_avatars(page):
-    """从聊天页面抓取用户头像 URL，按坐标匹配用户名"""
+    """从聊天页面抓取头像：按会话行匹配，且一张头像只能归属一个好友。"""
     try:
         targets = list(TARGET_USERS)
         if not targets:
@@ -1666,49 +2331,33 @@ def _scrape_avatars(page):
         time.sleep(2)
 
         data = page.evaluate("""(targetNames) => {
-            // 1. 收集所有包含用户名的文本位置（扩大元素类型）
-            const nameItems = [];
-            const allEls = document.querySelectorAll('div, span, li, a, p, section, h1, h2, h3, h4, h5, h6, button');
-            allEls.forEach(el => {
-                const text = (el.textContent || '').trim();
-                if (text.length === 0 || text.length > 200) return;
-                for (const name of targetNames) {
-                    if (text.includes(name) && text.length < name.length + 80) {
-                        const r = el.getBoundingClientRect();
-                        if (r.width > 0 && r.height > 0 && r.width < 400) {
-                            nameItems.push({ name, x: r.x, y: r.y, w: r.width, h: r.height });
-                        }
-                    }
-                }
-            });
-            // 2. 收集头像图片（>=32px，放宽尺寸限制）
-            const avatarImgs = [];
-            document.querySelectorAll('img').forEach(img => {
+            const isAvatar = (img) => {
                 const src = img.src || '';
-                if (!src || src.includes('svg')) return;
                 const r = img.getBoundingClientRect();
-                if (r.width < 32 || r.height < 32 || r.width > 200 || r.height > 200) return;
-                avatarImgs.push({ x: r.x, y: r.y, w: r.width, h: r.height, src });
-            });
-            // 3. 垂直距离匹配
-            const results = {};
-            for (const name of targetNames) {
-                const userItems = nameItems.filter(i => i.name === name);
-                if (userItems.length === 0) continue;
-                let best = null, bestScore = Infinity;
-                for (const pos of userItems) {
-                    for (const img of avatarImgs) {
-                        const vDist = Math.abs(img.y + img.h/2 - (pos.y + pos.h/2));
-                        if (vDist < 100 && vDist < bestScore) {
-                            bestScore = vDist;
-                            best = img.src;
-                        }
-                    }
+                return src && !src.startsWith('data:') && !src.includes('svg') &&
+                    r.width >= 32 && r.height >= 32 && r.width <= 200 && r.height <= 200;
+            };
+            const rows = Array.from(document.querySelectorAll('[class*="conversationConversationItem"]'));
+                const results = {};
+                const usedSources = new Set();
+                let matchedRows = 0;
+                for (const row of rows) {
+                    const text = (row.innerText || row.textContent || '').replace(/\\s+/g, ' ').trim();
+                    if (!text || text.length > 180) continue;
+                    const name = targetNames.find((candidate) => {
+                        if (!text.startsWith(candidate)) return false;
+                        const next = text.charAt(candidate.length);
+                        return !next || /[\\s🔥]/.test(next);
+                    });
+                    if (!name || results[name]) continue;
+                    const images = Array.from(row.querySelectorAll('img')).filter(isAvatar);
+                    if (images.length !== 1 || usedSources.has(images[0].src)) continue;
+                    results[name] = images[0].src;
+                    usedSources.add(images[0].src);
+                    matchedRows += 1;
                 }
-                if (best) results[name] = best;
-            }
-            results['__debug'] = 'names=' + nameItems.length + ' imgs=' + avatarImgs.length;
-            return results;
+                results['__debug'] = 'rows=' + rows.length + ' matched=' + matchedRows;
+                return results;
         }""", targets)
         debug_info = data.pop('__debug', '')
         log(f"  📊 头像扫描: {debug_info}")
@@ -1754,9 +2403,7 @@ def _should_skip_spark_check(today):
 
 
 def _init_today_baseline(today):
-    """每天首次运行时，从 spark_days_cache 取出"今日之前最终值"作为基准。
-    优先使用 cache 中的 prev_days（前次变化前的值），
-    如果已初始化过则直接返回已有基准值（不覆盖）。"""
+    """每天首次刷新前保存当时天数作为基准，后续检查不再改写。"""
     if os.path.exists(CONFIRM_FILE):
         try:
             with open(CONFIRM_FILE, "r", encoding="utf-8") as f:
@@ -1765,60 +2412,73 @@ def _init_today_baseline(today):
                 return st.get("prev_days", {})
         except:
             pass
-    # 从缓存取"前一次的最终值"作为今日基准
+    # 从缓存取刷新前的最新值；prev_days 可能跨越多天，不能作为今日比较基准。
     baseline = {}
     if os.path.exists(DAYS_CACHE):
         try:
             with open(DAYS_CACHE, "r", encoding="utf-8") as f:
                 cached = json.load(f)
-            # 优先使用 prev_days（变化前的值），更接近"昨日最终值"
-            if "prev_days" in cached and cached["prev_days"]:
-                baseline = cached["prev_days"]
-            else:
-                baseline = cached.get("days", {})
+            baseline = cached.get("days", {}) or cached.get("prev_days", {})
         except:
             pass
-    with open(CONFIRM_FILE, "w", encoding="utf-8") as f:
-        json.dump({"date": today, "confirmed": False, "prev_days": baseline, "latest_days": baseline}, f, ensure_ascii=False, indent=2)
+    if not isinstance(baseline, dict):
+        baseline = {}
+    baseline = {user: value for user, value in baseline.items() if user in TARGET_USERS and _valid_spark_day(value)}
+    _atomic_json_write(CONFIRM_FILE, {
+        "date": today,
+        "confirmed": False,
+        "prev_days": baseline,
+        "latest_days": baseline,
+        "users": {},
+    })
     log(f"📋 今日火花基准: {dict(baseline)}")
     return baseline
 
 
 def _confirm_spark_check(today, new_days):
-    """对比今日基准与新天数，确认对方也续了火花"""
+    """逐位好友对比今日基准，全部已增长后才确认对方已续火花。"""
     prev_days = _init_today_baseline(today)
-    increased = False
-    for user in prev_days:
-        old_v = prev_days.get(user, 0)
-        new_v = new_days.get(user, 0)
-        if new_v > old_v:
-            increased = True
-            break
-    # 更新 latest_days
-    with open(CONFIRM_FILE, "w", encoding="utf-8") as f:
-        json.dump({
-            "date": today,
-            "confirmed": increased,
-            "prev_days": prev_days,
-            "latest_days": new_days,
-        }, f, ensure_ascii=False, indent=2)
-    if increased:
-        log(f"✅ 对方今日已续火花（{dict(prev_days)}→{dict(new_days)}），今日不再检查")
+    states = {}
+    tracked_users = [user for user in TARGET_USERS if _valid_spark_day(prev_days.get(user))]
+    for user in TARGET_USERS:
+        old_v = prev_days.get(user)
+        new_v = new_days.get(user) if isinstance(new_days, dict) else None
+        if not _valid_spark_day(old_v):
+            states[user] = "unknown"
+        elif not _valid_spark_day(new_v):
+            states[user] = "pending"
+        elif new_v > old_v:
+            states[user] = "renewed"
+        else:
+            states[user] = "pending"
+    confirmed = bool(tracked_users) and all(states[user] == "renewed" for user in tracked_users)
+    _atomic_json_write(CONFIRM_FILE, {
+        "date": today,
+        "confirmed": confirmed,
+        "prev_days": prev_days,
+        "latest_days": new_days if isinstance(new_days, dict) else {},
+        "users": states,
+    })
+    if confirmed:
+        log(f"✅ 已确认 {len(tracked_users)} 位好友今日均续火花")
     else:
-        log(f"⏳ 对方尚未续火花（基准: {dict(prev_days)}，最新: {dict(new_days)}），继续检查")
+        pending = [user for user in tracked_users if states[user] != "renewed"]
+        log(f"⏳ 对方续火花待确认: {', '.join(pending) or '暂无可比对好友'}")
 
 
-def _update_spark_days():
-    """单独打开浏览器抓取火花天数，并判断对方是否续了"""
+def _update_spark_days(force=False):
+    """单独打开浏览器抓取火花天数；force 时始终实测，且绝不发送消息。"""
     if not os.path.exists(COOKIE_FILE):
         log("⚠️ 未检测到 Cookie 文件，跳过火花天数更新")
-        return
+        return False
     today = datetime.now(CHINA_TZ).strftime("%Y-%m-%d")
-    if _should_skip_spark_check(today):
+    if not force and _should_skip_spark_check(today):
         log(f"⏭️ 今日对方续火花已确认，跳过检查")
-        return
+        return True
 
     log("🔥 正在更新火花天数...")
+    # 必须在本次抓取前固定基准，不能使用抓取后缓存中的旧 prev_days。
+    _init_today_baseline(today)
     try:
         with open(COOKIE_FILE, "r", encoding="utf-8") as f:
             raw = json.load(f)
@@ -1839,21 +2499,16 @@ def _update_spark_days():
             context.add_cookies(cookies)
             page = context.new_page()
 
-            page.goto("https://www.douyin.com/", wait_until="domcontentloaded", timeout=60000)
-            time.sleep(3)
-            _dismiss_trust_dialog(page)
             page.goto("https://www.douyin.com/chat", wait_until="domcontentloaded", timeout=120000)
-            time.sleep(5)
+            _wait_until_page_ready(page)
             try:
                 page.wait_for_selector('[contenteditable="true"], .chat-container, [class*="chat"]', timeout=60000)
             except:
                 pass
             time.sleep(3)
             _dismiss_trust_dialog(page)
-            try:
-                _scrape_spark_days(page)
-            except Exception as e:
-                log(f"⚠️ 无法进入私信抓取火花天数: {e}")
+            _raise_if_captcha(page)
+            scraped = _scrape_spark_days(page)
 
             try:
                 browser.close()
@@ -1866,6 +2521,10 @@ def _update_spark_days():
                 except:
                     pass
 
+        if not scraped:
+            log("⚠️ 火花天数未更新，跳过续火确认")
+            return False
+
         # 读取最新天数，判断对方是否续了
         if os.path.exists(DAYS_CACHE):
             try:
@@ -1875,8 +2534,10 @@ def _update_spark_days():
                     _confirm_spark_check(today, new_days)
             except:
                 pass
+        return True
     except Exception as e:
         log(f"⚠️ 更新火花天数失败: {e}")
+        return False
 
 
 def _run_spark_session(force=False):
@@ -1918,30 +2579,12 @@ def _run_spark_session(force=False):
         page = context.new_page()
         log(f"✅ 浏览器就绪 ({time.time()-t0:.1f}s)")
 
-        # 先访问主页建立 Cookie/Session，再跳转聊天页
-        log("🌐 正在打开 douyin.com...")
-        page.goto("https://www.douyin.com/", wait_until="domcontentloaded", timeout=60000)
-        time.sleep(3)
-        _dismiss_trust_dialog(page)
-
-        # === 主页登录过期检测（提前拦截，避免浪费时间）===
-        try:
-            body_text = page.locator('body').first.inner_text()[:500]
-            if '登录后' in body_text or '扫码登录' in body_text or '登录过期' in body_text:
-                log("🔒 Cookie 已过期！检测到页面登录提示，请重新登录")
-                _invalidate_login_cache()
-                raise LoginExpiredException("Cookie 已过期")
-        except LoginExpiredException:
-            raise
-        except Exception:
-            pass
-
-        log(f"✅ 主页加载完成 ({time.time()-t0:.1f}s)")
-
-        log("🌐 跳转到 douyin.com/chat...")
+        log("🌐 正在打开 douyin.com/chat...")
         page.goto("https://www.douyin.com/chat", wait_until="domcontentloaded", timeout=120000)
         log(f"✅ 聊天页面加载完成 ({time.time()-t0:.1f}s)")
         time.sleep(5)
+        _dismiss_trust_dialog(page)
+        _raise_if_captcha(page)
 
         # === 登录过期检测 ===
         try:
@@ -1979,6 +2622,7 @@ def _run_spark_session(force=False):
 
         # === Step 1: 抓初始天数 + 确认 ===
         log("📸 抓取初始火花天数...")
+        _init_today_baseline(now.strftime("%Y-%m-%d"))
         _scrape_avatars(page)
         _open_session_list(page)
         time.sleep(1)
@@ -2054,15 +2698,17 @@ def _run_spark_session(force=False):
 
 
 def main(force=False):
+    global RISK_VERIFICATION_REQUIRED
+    RISK_VERIFICATION_REQUIRED = False
     # === 快速检查：没有 Cookie 文件就跳过（不开浏览器） ===
     if not os.path.exists(COOKIE_FILE):
         log("⚠️ 未检测到 Cookie 文件，请先登录后再试")
-        return
+        return False
 
     # === 并发互斥锁 ===
     if not _acquire_lock():
         log("⚠️ 已有另一个火花会话正在运行（锁文件被占用），跳过本次执行")
-        return
+        return False
 
     try:
         t_start = time.time()
@@ -2079,7 +2725,7 @@ def main(force=False):
         # === 已发送则跳过 ===
         if not force and already_sent_today():
             log("⏭️ 今天已经发送过，跳过")
-            return
+            return False
 
         # === 检查时间窗口 ===
         window = in_time_window()
@@ -2087,15 +2733,18 @@ def main(force=False):
 
         if not at_window:
             log("⏭️ 不在允许的时间窗口内，跳过")
-            return
+            return False
 
         # === 单次浏览器会话：抓天数 → 发送 → 再抓天数 ===
         log(f"🕐 在 {'force' if force else window} 状态，开始火花会话")
         success = False
         try:
-            success = _run_spark_session(force=force)
+            success = _run_spark_session_parallel(force=force)
         except LoginExpiredException:
             log("🔒 Cookie 已过期，请重新登录后再试")
+        except RiskVerificationRequired:
+            RISK_VERIFICATION_REQUIRED = True
+            log("⚠️ 检测到验证码中转页，等待人工验证")
         except Exception as e:
             log(f"❌ 火花会话异常: {e}")
 
@@ -2105,6 +2754,7 @@ def main(force=False):
             log(f"🎉 全部发送成功，耗时 {elapsed:.0f}s，状态已记录")
         else:
             log(f"❌ 部分发送失败，耗时 {elapsed:.0f}s，状态未记录")
+        return success
     finally:
         _release_lock()
 

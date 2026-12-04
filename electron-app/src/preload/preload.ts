@@ -36,6 +36,14 @@ const electronAPI = {
   cookieLoad: () =>
     ipcRenderer.invoke(IPC_CHANNELS.COOKIE_LOAD),
 
+  profilesList: () => ipcRenderer.invoke(IPC_CHANNELS.PROFILES_LIST),
+  profilesCreate: (name?: string) => ipcRenderer.invoke(IPC_CHANNELS.PROFILES_CREATE, name),
+  profilesSwitch: (id: string) => ipcRenderer.invoke(IPC_CHANNELS.PROFILES_SWITCH, id),
+  profilesUpdate: (id: string, name: string, note: string) => ipcRenderer.invoke(IPC_CHANNELS.PROFILES_UPDATE, id, name, note),
+  profilesDelete: (id: string) => ipcRenderer.invoke(IPC_CHANNELS.PROFILES_DELETE, id),
+  profilesExport: (id: string) => ipcRenderer.invoke(IPC_CHANNELS.PROFILES_EXPORT, id),
+  profilesPause: (id: string, paused: boolean) => ipcRenderer.invoke(IPC_CHANNELS.PROFILES_PAUSE, id, paused),
+
   // 好友管理
   friendsList: () =>
     ipcRenderer.invoke(IPC_CHANNELS.FRIENDS_LIST),
@@ -45,12 +53,14 @@ const electronAPI = {
     ipcRenderer.invoke(IPC_CHANNELS.FRIENDS_REMOVE, username),
   friendsUpdate: (payload: { name: string; newName?: string; douyin_id?: string }) =>
     ipcRenderer.invoke(IPC_CHANNELS.FRIENDS_UPDATE, payload),
+  friendsReorder: (names: string[]) =>
+    ipcRenderer.invoke(IPC_CHANNELS.FRIENDS_REORDER, names),
   friendsIdentify: (username: string) =>
     ipcRenderer.invoke(IPC_CHANNELS.FRIENDS_IDENTIFY, username),
 
   // 续火花
-  sparkSend: (force?: boolean) =>
-    ipcRenderer.invoke(IPC_CHANNELS.SPARK_SEND, force),
+  sparkSend: (force?: boolean, users?: string[]) =>
+    ipcRenderer.invoke(IPC_CHANNELS.SPARK_SEND, force, users),
   sparkStatus: () =>
     ipcRenderer.invoke(IPC_CHANNELS.SPARK_STATUS),
   sparkRefreshDays: (force = false) =>

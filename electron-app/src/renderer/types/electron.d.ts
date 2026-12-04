@@ -6,7 +6,17 @@ export interface SparkStatusResult {
   cookieValid: boolean;
   avatars?: Record<string, string>;
   lastSend: string | null;
+  sentUsers?: string[];
+  sendRecords?: SendRecord[];
   schedulerRunning: boolean | null;
+}
+
+export interface SendRecord {
+  timestamp: string;
+  date: string;
+  users: string[];
+  force: boolean;
+  success: boolean;
 }
 
 export interface SparkSendResult {
@@ -15,6 +25,7 @@ export interface SparkSendResult {
   failCount: number;
   failedUsers: string[];
   screenshots: string[];
+  captchaRequired?: boolean;
   message?: string;
   error?: string;
 }
@@ -67,6 +78,19 @@ export interface HistorySparkDaysResult {
     days: Record<string, number>;
     prev_days?: Record<string, number>;
   }>;
+  sendRecords?: SendRecord[];
+}
+
+export interface LocalProfile {
+  id: string;
+  name: string;
+  note: string;
+  douyinId?: string;
+  avatarFile?: string;
+  paused?: boolean;
+  createdAt: string;
+  active: boolean;
+  hasCookie: boolean;
 }
 
 export interface ScreenshotsListResult {
@@ -134,18 +158,41 @@ export interface ElectronAPI {
   cookieSave: () => Promise<{ success: boolean }>;
   cookieLoad: () => Promise<{ success: boolean; data: any }>;
 
+  profilesList: () => Promise<{ success: boolean; profiles: LocalProfile[]; error?: string }>;
+  profilesCreate: (name?: string) => Promise<{ success: boolean; profile?: LocalProfile; error?: string }>;
+  profilesSwitch: (id: string) => Promise<{ success: boolean; profile?: LocalProfile; error?: string }>;
+  profilesUpdate: (id: string, name: string, note: string) => Promise<{ success: boolean; profile?: LocalProfile; error?: string }>;
+  profilesDelete: (id: string) => Promise<{ success: boolean; profile?: LocalProfile; error?: string }>;
+  profilesExport: (id: string) => Promise<{ success: boolean; canceled?: boolean; path?: string; error?: string }>;
+  profilesPause: (id: string, paused: boolean) => Promise<{ success: boolean; profile?: LocalProfile; error?: string }>;
+
   // 好友管理
   friendsList: () => Promise<FriendsListResult>;
   friendsAdd: (username: string) => Promise<{ success: boolean; error?: string }>;
   friendsRemove: (username: string) => Promise<{ success: boolean; error?: string }>;
   friendsUpdate: (payload: { name: string; newName?: string; douyin_id?: string }) => Promise<{ success: boolean; error?: string }>;
+  friendsReorder: (names: string[]) => Promise<{ success: boolean; error?: string }>;
   friendsIdentify: (username: string) => Promise<FriendsIdentifyResult>;
 
   // 续火花
-  sparkSend: (force?: boolean) => Promise<SparkSendResult>;
+  sparkSend: (force?: boolean, users?: string[]) => Promise<SparkSendResult>;
   sparkStatus: () => Promise<SparkStatusResult>;
-  sparkRefreshDays: (force?: boolean) => Promise<{ success: boolean }>;
-  sparkSchedulerStatus: () => Promise<{ success: boolean; running: boolean }>;
+  sparkRefreshDays: (force?: boolean) => Promise<{ success: boolean; error?: string }>;
+  sparkSchedulerStatus: () => Promise<{
+    success: boolean;
+    running: boolean;
+    currentWindow: string | null;
+    lastCheck: string | null;
+    nextAction: string | null;
+    task: {
+      exists: boolean;
+      state: string | null;
+      enabled: boolean;
+      nextRunTime: string | null;
+      lastRunTime: string | null;
+      lastResult: string | null;
+    };
+  }>;
 
   // 历史
   historySparkDays: () => Promise<HistorySparkDaysResult>;
