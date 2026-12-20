@@ -32,6 +32,7 @@ import sys
 import time
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
+from process_status import is_process_running
 
 # 将项目根目录（自身所在目录的父目录）和原始项目目录加入 sys.path
 ENGINE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -63,31 +64,17 @@ def _find_original_script(name: str):
 
 def _import_douyin_spark():
     """动态导入 douyin_spark 模块"""
-    # 先移除当前目录的同名模块缓存
-    for k in list(sys.modules.keys()):
-        if 'douyin_spark' in k:
-            del sys.modules[k]
-    # 始终优先从 ENGINE_DIR 导入（与 engine.py 同目录）
-    # 插入到 sys.path 最前面，防止同名旧版文件干扰
-    for p in [ENGINE_DIR]:
-        if p not in sys.path:
-            sys.path.insert(0, p)
-    # 尝试导入
+    import importlib.util
+
     try:
-        import douyin_spark
-        return douyin_spark
+        spec = importlib.util.spec_from_file_location(
+            "douyin_spark", os.path.join(ENGINE_DIR, "douyin_spark.py")
+        )
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
     except ImportError:
-        try:
-            import importlib.util
-            spec = importlib.util.spec_from_file_location("douyin_spark",
-                os.path.join(ENGINE_DIR, "douyin_spark.py"))
-            if spec and spec.loader:
-                mod = importlib.util.module_from_spec(spec)
-                spec.loader.exec_module(mod)
-                return mod
-        except Exception:
-            pass
-    return None
+        return None
 
 
 def _import_email_alert():
@@ -198,12 +185,10 @@ def _acquire_json_lock(lock_path: str, timeout: float = 10) -> bool:
             try:
                 with open(lock_path, "r", encoding="utf-8") as stream:
                     old_pid = int(stream.read().strip())
-                os.kill(old_pid, 0)
-            except (ValueError, PermissionError, OSError):
-                try:
+                if not is_process_running(old_pid):
                     os.remove(lock_path)
-                except OSError:
-                    pass
+            except (ValueError, OSError):
+                pass
             time.sleep(0.05)
         except OSError:
             time.sleep(0.05)
@@ -268,7 +253,7 @@ def _read_fresh_login_cache(data_dir: str):
             cached = json.load(f)
         if not isinstance(cached, dict):
             return None
-        if cached.get("valid") is not True:
+        if cached.get("valid") is not True or cached.get("confirmed") is False:
             return None
         checked_at = datetime.fromisoformat(cached.get("checked_at", ""))
         if checked_at.tzinfo is None:
@@ -316,12 +301,26 @@ def action_status(data_dir: str, json_mode: bool = True) -> dict:
     # 火花天数
     days_cache_path = _get_days_cache_path(data_dir)
     days = {}
+    days_updated_at = None
     if os.path.exists(days_cache_path):
         try:
             with open(days_cache_path, "r", encoding="utf-8") as f:
-                days = json.load(f).get("days", {})
+                cache = json.load(f)
+                days = cache.get("days", {})
+                days_updated_at = cache.get("updated_at")
         except Exception:
             pass
+    friends = set()
+    try:
+        with open(_get_config_path(data_dir), "r", encoding="utf-8") as f:
+            configured = json.load(f).get("target_users", [])
+        for friend in configured:
+            name = friend.get("name") if isinstance(friend, dict) else friend
+            if isinstance(name, str) and name.strip():
+                friends.add(name.strip())
+    except (OSError, ValueError, AttributeError, TypeError):
+        pass
+    days = {name: count for name, count in days.items() if name in friends} if isinstance(days, dict) else {}
 
     # Cookie 有效性（默认 false，仅当有实测缓存且 valid=true 时才返回 true）
     cookie_path = _get_cookie_path(data_dir)
@@ -334,19 +333,7 @@ def action_status(data_dir: str, json_mode: bool = True) -> dict:
                     _st = json.load(_f)
                 # 只有缓存明确说 valid 才认为有效
                 if isinstance(_st, dict) and _st.get("valid") is True:
-                    # 且缓存不能超过 1 小时
-                    checked_at = _st.get("checked_at", "")
-                    if checked_at:
-                        try:
-                            from datetime import datetime as _dt, timezone as _tz, timedelta as _td
-                            check_time = _dt.fromisoformat(checked_at)
-                            now = _dt.now(_tz.utc)
-                            if (now - check_time).total_seconds() < 3600:
-                                cookie_valid = True
-                        except Exception:
-                            cookie_valid = True  # 无法解析时间，乐观信任
-                    else:
-                        cookie_valid = True
+                    cookie_valid = True
             except Exception:
                 pass
     cookie_total = 0
@@ -406,6 +393,8 @@ def action_status(data_dir: str, json_mode: bool = True) -> dict:
         "sentToday": sent_today,
         "streak": streak,
         "days": days,
+        "daysUpdatedAt": days_updated_at,
+        "friendCount": len(friends),
         "cookieValid": cookie_valid,
         "cookieTotal": cookie_total,
         "cookieValidCount": cookie_valid_count,
@@ -428,47 +417,47 @@ def action_send(data_dir: str, force: bool = False, users: list[str] | None = No
         result = {"success": False, "error": "无法导入 douyin_spark 模块"}
         _json_out(result, json_mode)
         return result
+    spark.SHARED_DATA_DIR = data_dir
+    spark._rebind_paths()
+    if not spark._acquire_lock():
+        result = {"success": False, "error": "此账户已有任务正在运行"}
+        _json_out(result, json_mode)
+        return result
+    try:
+        return _send_with_lock(spark, data_dir, force, users, json_mode)
+    finally:
+        spark._release_lock()
 
-    # 注入路径配置
-    if hasattr(spark, 'SCRIPT_DIR'):
-        spark.SCRIPT_DIR = data_dir
-    if hasattr(spark, 'STATE_FILE'):
-        spark.STATE_FILE = _get_state_path(data_dir)
-    if hasattr(spark, 'STREAK_FILE'):
-        spark.STREAK_FILE = _get_streak_path(data_dir)
-    if hasattr(spark, 'DAYS_CACHE'):
-        spark.DAYS_CACHE = _get_days_cache_path(data_dir)
-    if hasattr(spark, 'DAYS_HISTORY'):
-        spark.DAYS_HISTORY = _get_days_history_path(data_dir)
-    if hasattr(spark, 'HISTORY_BACKUP_DIR'):
-        spark.HISTORY_BACKUP_DIR = os.path.join(data_dir, 'history_backups')
-    if hasattr(spark, 'HISTORY_LOCK_FILE'):
-        spark.HISTORY_LOCK_FILE = os.path.join(data_dir, '.spark_days_history.lock')
-    if hasattr(spark, 'LOGIN_CHECK_FILE'):
-        spark.LOGIN_CHECK_FILE = _get_login_check_path(data_dir)
-    if hasattr(spark, 'AVATARS_FILE'):
-        spark.AVATARS_FILE = os.path.join(data_dir, ".spark_avatars")
-    if hasattr(spark, 'COOKIE_FILE'):
-        spark.COOKIE_FILE = _get_cookie_path(data_dir)
-    if hasattr(spark, 'LOG_FILE'):
-        spark.LOG_FILE = os.path.join(data_dir, ".spark_log")
-    if hasattr(spark, 'AVATARS_FILE'):
-        spark.AVATARS_FILE = os.path.join(data_dir, ".spark_avatars")
-    if hasattr(spark, 'CONFIRM_FILE'):
-        spark.CONFIRM_FILE = os.path.join(data_dir, ".spark_confirm")
-    if hasattr(spark, '_CONFIG_FILE'):
-        spark._CONFIG_FILE = _get_config_path(data_dir)
-        # 重新从正确的配置路径读取 TARGET_USERS（模块加载时已读到旧路径的）
-        try:
-            _cfg_path = _get_config_path(data_dir)
-            if os.path.exists(_cfg_path):
-                with open(_cfg_path, "r", encoding="utf-8") as _f:
-                    _cfg = json.load(_f)
-                    _users = _cfg.get("target_users")
-                    if _users and isinstance(_users, list) and len(_users) > 0:
-                        spark.TARGET_USERS = _users
-        except Exception:
-            pass
+
+def _send_with_lock(spark, data_dir, force, users, json_mode):
+    configured_names = list(spark.TARGET_USERS)
+    if users is not None:
+        requested = set(users)
+        spark.TARGET_USERS = [name for name in configured_names if name in requested]
+        if not spark.TARGET_USERS:
+            result = {"success": False, "error": "请选择有效的目标好友"}
+            _json_out(result, json_mode)
+            return result
+
+    # Today's send history is authoritative for automatic retries after a partial send.
+    delivered = set()
+    try:
+        with open(_get_send_history_path(data_dir), "r", encoding="utf-8") as stream:
+            today = datetime.now(CHINA_TZ).date().isoformat()
+            for record in json.load(stream):
+                if isinstance(record, dict) and record.get("date") == today:
+                    delivered.update(record.get("users", []))
+    except (ValueError, OSError, TypeError):
+        pass
+    if not force:
+        spark.TARGET_USERS = [name for name in spark.TARGET_USERS if name not in delivered]
+    if not spark.TARGET_USERS:
+        if configured_names and delivered.issuperset(configured_names) and not spark.already_sent_today():
+            spark.mark_sent()
+        result = {"success": True, "sentCount": 0, "failCount": 0}
+        _json_out(result, json_mode)
+        return result
+
     # 根据配置决定是否隐藏浏览器
     if hasattr(spark, 'HEADLESS'):
         try:
@@ -482,25 +471,6 @@ def action_send(data_dir: str, force: bool = False, users: list[str] | None = No
         except Exception:
             spark.HEADLESS = False
 
-    # 重绑定共享数据目录并重载好友列表（多级匹配）
-    if hasattr(spark, 'SHARED_DATA_DIR'):
-        spark.SHARED_DATA_DIR = data_dir
-    if hasattr(spark, '_rebind_paths'):
-        spark._rebind_paths()
-
-    # 强制发送可传入前端选中的目标；没有选择时才使用配置中的完整好友列表。
-    if users:
-        selected = []
-        seen = set()
-        for user in users:
-            name = str(user).strip()
-            if name and name not in seen:
-                seen.add(name)
-                selected.append(name)
-        spark.TARGET_USERS = selected
-        if hasattr(spark, 'TARGET_FRIENDS'):
-            spark.TARGET_FRIENDS = [friend for friend in spark.TARGET_FRIENDS if friend.get('name') in seen]
-
     screenshots_before = {}
     ss_dir = os.path.join(data_dir, "screenshots")
     if os.path.isdir(ss_dir):
@@ -512,65 +482,20 @@ def action_send(data_dir: str, force: bool = False, users: list[str] | None = No
                 except OSError:
                     pass
 
-    # 记录上次失败用户列表
-    prev_failed_path = os.path.join(data_dir, ".spark_failed_users")
-    prev_failed = []
-    if os.path.exists(prev_failed_path):
-        try:
-            with open(prev_failed_path, "r", encoding="utf-8") as f:
-                prev_failed = json.load(f)
-        except:
-            pass
-
-    # 如果 force 不是 True 且有上次失败记录，只发送失败用户
-    if prev_failed and force is not True:
-        # 设置 TARGET_USERS 为上次失败的用户
-        if hasattr(spark, 'TARGET_USERS'):
-            old_users = list(spark.TARGET_USERS)
-            spark.TARGET_USERS = prev_failed
-            if json_mode:
-                print(f"[engine] 🔁 上次 {len(prev_failed)} 人未成功，仅重试这些人", file=sys.stderr)
-
-    sent_users = []
-    failed_users = []
-
-    # Monkey-patch send_to_friend to track results
-    _original_send = getattr(spark, 'send_to_friend', None)
-    if _original_send:
-        def _tracked_send(page, friend, msg):
-            result = _original_send(page, friend, msg)
-            if result and result.get('ok'):
-                sent_users.append(result.get('name') or friend.get('name'))
-            else:
-                failed_users.append(friend.get('name'))
-            return result
-        spark.send_to_friend = _tracked_send
-
     try:
-        success = spark.main(force=force) is True
+        success = spark.main(force=force, lock_held=True) is True
     except Exception as e:
         success = False
         if json_mode:
             print(f"[engine] 发送异常: {e}", file=sys.stderr)
 
-    # 并发发送路径在 worker 中直接执行 send_to_friend，不会经过上面的
-    # 主线程 monkey-patch；优先使用并发模块汇总的真实结果，避免明明发出
-    # 成功消息却被前端显示为“发送失败”。
-    parallel_results = getattr(spark, "LAST_SEND_RESULTS", None)
-    if isinstance(parallel_results, dict) and parallel_results:
-        sent_users = [name for name, ok in parallel_results.items() if ok]
-        failed_users = [name for name, ok in parallel_results.items() if not ok]
-        success = len(failed_users) == 0 and len(sent_users) > 0
-
-    # 保存失败用户列表
-    try:
-        with open(prev_failed_path, "w", encoding="utf-8") as f:
-            json.dump(failed_users, f, ensure_ascii=False)
-    except:
-        pass
+    sent_users = [name for name, ok in spark.LAST_SEND_RESULTS.items() if ok]
+    failed_users = [name for name, ok in spark.LAST_SEND_RESULTS.items() if not ok]
 
     try:
         _append_send_history(data_dir, sent_users, force, success)
+        if sent_users and (delivered | set(sent_users)).issuperset(configured_names):
+            spark.mark_sent()
     except Exception as e:
         if json_mode:
             print(f"[engine] 发送记录写入失败: {e}", file=sys.stderr)
@@ -662,15 +587,26 @@ def action_refresh_days(data_dir: str, force: bool = False, json_mode: bool = Tr
 
     try:
         if hasattr(spark, '_update_spark_days'):
-            updated = spark._update_spark_days(force=force)
-            result = {"success": True} if updated is True else {
-                "success": False,
-                "error": "未能获取火花天数，请查看日志后重试",
-            }
+            if not spark._acquire_lock(timeout=2):
+                result = {"success": False, "error": "此账户正在运行其他任务，请稍后刷新"}
+                _json_out(result, json_mode)
+                return result
+            try:
+                updated = spark._update_spark_days(force=force)
+            finally:
+                spark._release_lock()
+            if updated:
+                result = {"success": True, "observedCount": len(updated) if isinstance(updated, dict) else 0}
+            else:
+                result = {"success": False, "error": "未能获取火花天数，请查看日志后重试"}
         else:
             result = {"success": False, "error": "当前引擎不支持火花天数刷新"}
     except Exception as e:
-        result = {"success": False, "error": str(e)}
+        result = {
+            "success": False,
+            "error": str(e),
+            "captchaRequired": isinstance(e, spark.RiskVerificationRequired),
+        }
 
     _json_out(result, json_mode)
     return result

@@ -7,16 +7,19 @@ import { pythonEngine } from '../python-engine';
 import { getDefaultScheduler } from '../scheduler';
 import { getSparkSchedulerTaskStatus } from '../task-scheduler';
 import { promptRiskVerification } from '../risk-verification';
+import { getSharedDataDir } from '../shared-data-dir';
 
 export function registerSparkHandlers(): void {
   // 发送火花
   ipcMain.handle(IPC_CHANNELS.SPARK_SEND, async (_event, force?: boolean, users?: string[]) => {
     try {
-      const selectedUsers = Array.isArray(users) ? users.filter((user) => typeof user === 'string' && user.trim()) : [];
-      let result = await pythonEngine.send(!!force, selectedUsers);
+      const selectedUsers = Array.isArray(users) ? users.filter((user) => typeof user === 'string' && user.trim()) : undefined;
+      if (selectedUsers?.length === 0) return { success: false, sentCount: 0, failCount: 0, error: '请选择目标好友' };
+      const dataDir = getSharedDataDir();
+      let result = await pythonEngine.send(!!force, selectedUsers, dataDir);
       if (result.captchaRequired) {
-        const verified = await promptRiskVerification();
-        if (verified) result = await pythonEngine.send(!!force, selectedUsers);
+        const verified = await promptRiskVerification(dataDir);
+        if (verified && !result.sentCount) result = await pythonEngine.send(!!force, selectedUsers, dataDir);
       }
 
       return {
@@ -46,6 +49,8 @@ export function registerSparkHandlers(): void {
         sentToday: statusResult.sentToday === true,
         streak: statusResult.streak || 0,
         days: statusResult.days || {},
+        daysUpdatedAt: statusResult.daysUpdatedAt || null,
+        friendCount: statusResult.friendCount || 0,
         cookieValid: statusResult.cookieValid === true,
         cookieTotal: statusResult.cookieTotal || 0,
         cookieValidCount: statusResult.cookieValidCount || 0,
@@ -73,8 +78,12 @@ export function registerSparkHandlers(): void {
   // 刷新火花天数
   ipcMain.handle(IPC_CHANNELS.SPARK_REFRESH_DAYS, async (_event, force = false) => {
     try {
-      const result = await pythonEngine.refreshDays(!!force);
-      return { success: result.success === true, error: result.error };
+      const dataDir = getSharedDataDir();
+      let result = await pythonEngine.refreshDays(!!force, dataDir);
+      if (result.captchaRequired && await promptRiskVerification(dataDir)) {
+        result = await pythonEngine.refreshDays(!!force, dataDir);
+      }
+      return { success: result.success === true, observedCount: result.observedCount, error: result.error };
     } catch (err) {
       return { success: false, error: String(err) };
     }

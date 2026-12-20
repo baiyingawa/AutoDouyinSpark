@@ -89,16 +89,16 @@ export class PythonEngine {
   }
 
   // --- 发送 ---
-  async send(force: boolean = false, users: string[] = []): Promise<any> {
-    const extra = force ? ['--force', ...(users.length ? ['--users', ...users] : [])] : [];
+  async send(force = false, users?: string[], dataDir = getDataDir()): Promise<any> {
+    const extra = force ? ['--force', ...(users?.length ? ['--users', ...users] : [])] : [];
     // 单个好友加载慢或多浏览器并发时，2 分钟会强制结束 Python 并关闭浏览器。
-    return this.callEngine('send', extra, undefined, getDataDir(), 600000);
+    return this.callEngine('send', extra, undefined, dataDir, 600000);
   }
 
   // --- 刷新天数 ---
-  async refreshDays(force = false): Promise<any> {
+  async refreshDays(force = false, dataDir = getDataDir()): Promise<any> {
     // 仅抓取天数也需要等待聊天页完整加载，不能沿用默认两分钟超时。
-    return this.callEngine('refresh-days', force ? ['--force'] : [], undefined, getDataDir(), 300000);
+    return this.callEngine('refresh-days', force ? ['--force'] : [], undefined, dataDir, 300000);
   }
 
   // --- 登录 ---
@@ -134,8 +134,8 @@ export class PythonEngine {
     return this.callEngine('risk-verify', [], undefined, dataDir || getDataDir());
   }
 
-  async checkLogin(): Promise<any> {
-    return this.callEngine('check-login');
+  async checkLogin(dataDir = getDataDir()): Promise<any> {
+    return this.callEngine('check-login', [], undefined, dataDir);
   }
 
   async checkPlaywright(): Promise<any> {

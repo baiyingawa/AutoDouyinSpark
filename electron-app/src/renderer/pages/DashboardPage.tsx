@@ -1,506 +1,257 @@
-import React, { useState, useEffect, useCallback, useRef } from 'react';
-import { Sparkles, Send, RefreshCw, Flame, Users, Clock, CheckCircle, XCircle, AlertCircle, Info, X, Loader2 } from 'lucide-react';
-import { useNavigate, useLocation } from 'react-router-dom';
-
-import type { SparkSendResult } from '../types/electron';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  AlertCircle, CheckCircle, Clock, Flame, Info, RefreshCw, Send, Sparkles, Users, X,
+} from 'lucide-react';
+import { useLocation, useNavigate } from 'react-router-dom';
+import LoadingSpinner from '../components/LoadingSpinner';
 import UpdateBanner from '../components/UpdateBanner';
+import type { SparkStatusResult } from '../types/electron';
 
-interface SparkStatus {
-  success: boolean;
-  sentToday: boolean;
-  streak: number;
-  days: Record<string, number>;
-  cookieValid: boolean;
-  cookieTotal?: number;
-  cookieValidCount?: number;
-  cookieNames?: string[];
-  avatars?: Record<string, string>;
-  lastSend: string | null;
-  sentUsers?: string[];
-  schedulerRunning: boolean | null;
-}
+type Feedback = { tone: 'success' | 'warning' | 'error'; text: string };
 
-const DashboardPage: React.FC = () => {
+const buttonStyle = 'inline-flex min-h-10 items-center justify-center gap-2 rounded-xl px-4 text-sm font-semibold transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-pink-300 disabled:opacity-50';
+
+const dateLabel = new Intl.DateTimeFormat('zh-CN', {
+  timeZone: 'Asia/Shanghai',
+  year: 'numeric', month: 'long', day: 'numeric', weekday: 'long',
+});
+
+const refreshTime = new Intl.DateTimeFormat('zh-CN', {
+  timeZone: 'Asia/Shanghai',
+  month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit',
+});
+
+export default function DashboardPage() {
   const navigate = useNavigate();
   const location = useLocation();
-  const [status, setStatus] = useState<SparkStatus | null>(null);
-  const [sending, setSending] = useState(false);
-  const [forceSendMsg, setForceSendMsg] = useState<string | null>(null); // "发送中" 或结果
-  const [refreshing, setRefreshing] = useState(false);
+  const [status, setStatus] = useState<SparkStatusResult | null>(null);
+  const [busy, setBusy] = useState<'send' | 'refresh' | null>(null);
+  const [feedback, setFeedback] = useState<Feedback | null>(null);
   const [loading, setLoading] = useState(true);
-  const [showCookieInfo, setShowCookieInfo] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [sendResult, setSendResult] = useState<string | null>(null);
-  const [lastSendResult, setLastSendResult] = useState<SparkSendResult | null>(null);
-  // 彩蛋：灰色按钮解锁（用 ref 避免闭包问题）
-  const clickCountRef = useRef(0);
-  const mouseMovedRef = useRef(false);
-  const [unlockText, setUnlockText] = useState('');
+  const [failedUsers, setFailedUsers] = useState<string[]>([]);
+  const cookieDialog = useRef<HTMLDialogElement>(null);
+  const handledRequest = useRef<string | null>(null);
+  const running = useRef(false);
 
-  // 加载状态
   const loadStatus = useCallback(async () => {
     try {
-      const result: SparkStatus = await window.electronAPI.sparkStatus();
+      const result = await window.electronAPI.sparkStatus();
+      if (!result.success) throw new Error(result.error || '无法读取首页状态');
       setStatus(result);
-      setError(null);
-    } catch (err) {
-      setError(String(err));
+      return result;
+    } catch (error) {
+      setFeedback({ tone: 'error', text: error instanceof Error ? error.message : String(error) });
+      return null;
+    } finally {
+      setLoading(false);
     }
-    setLoading(false);
   }, []);
 
   useEffect(() => {
-    loadStatus();
-
-    const handleFriendsChanged = () => loadStatus();
-    window.addEventListener('friends-changed', handleFriendsChanged);
-
-    return () => {
-      window.removeEventListener('friends-changed', handleFriendsChanged);
-    };
+    void loadStatus();
+    const update = () => { void loadStatus(); };
+    window.addEventListener('friends-changed', update);
+    return () => window.removeEventListener('friends-changed', update);
   }, [loadStatus]);
 
-  // 监听来自好友页的强制发送请求（通过 navigate state）
+  const runAction = useCallback(async (kind: 'send' | 'refresh', users?: string[]) => {
+    if (running.current || users?.length === 0) return;
+    running.current = true;
+    setBusy(kind);
+    setFeedback(null);
+    if (kind === 'send') window.dispatchEvent(new CustomEvent('log-panel:auto-expand'));
+    try {
+      if (kind === 'send') {
+        const result = await window.electronAPI.sparkSend(true, users);
+        setFailedUsers(result.failedUsers || []);
+        if (result.sentCount > 0) {
+          const failed = result.failedUsers?.length ? `，失败 ${result.failedUsers.join('、')}` : '';
+          setFeedback({
+            tone: result.failCount ? 'warning' : 'success',
+            text: `已发送给 ${result.sentCount} 位好友${failed}`,
+          });
+          window.dispatchEvent(new CustomEvent('log-panel:auto-collapse'));
+        } else {
+          setFeedback({ tone: 'error', text: result.error || '发送失败' });
+        }
+        await loadStatus();
+      } else {
+        const result = await window.electronAPI.sparkRefreshDays(true);
+        if (!result.success) throw new Error(result.error || '无法读取火花天数');
+        const latest = await loadStatus();
+        if (latest) {
+          const count = result.observedCount ?? 0;
+          const total = latest.friendCount ?? count;
+          setFeedback({
+            tone: count < total ? 'warning' : 'success',
+            text: count < total
+              ? `读取到 ${count} / ${total} 位好友的火花天数，其余保留上次读数`
+              : `已刷新 ${count} 位好友的火花天数`,
+          });
+        }
+      }
+    } catch (error) {
+      setFeedback({ tone: 'error', text: error instanceof Error ? error.message : String(error) });
+    } finally {
+      setBusy(null);
+      running.current = false;
+    }
+  }, [loadStatus]);
+
   useEffect(() => {
     const state = location.state as { forceSendTriggered?: boolean; forceSendUsers?: string[] } | null;
-    if (state?.forceSendTriggered) {
-      // 清除 state，防止刷新重复触发
-      navigate('/', { state: {}, replace: true });
+    if (!state?.forceSendTriggered || handledRequest.current === location.key) return;
+    handledRequest.current = location.key;
+    navigate('/', { replace: true });
+    if (state.forceSendUsers?.length) void runAction('send', state.forceSendUsers);
+  }, [location.key, location.state, navigate, runAction]);
 
-      setForceSendMsg('发送中...');
-      setSending(true);
-      window.dispatchEvent(new CustomEvent('log-panel:auto-expand'));
-
-      window.electronAPI.sparkSend(true, state.forceSendUsers || []).then(async (result) => {
-        if (result.success) {
-          setForceSendMsg(`✅ 强制发送成功！(${result.sentCount} 条)`);
-        } else if (result.sentCount > 0) {
-          const failed = result.failedUsers?.length ? `：失败好友 ${result.failedUsers.join('、')}` : '';
-          setForceSendMsg(`⚠️ 部分发送完成（成功 ${result.sentCount} 条，失败 ${result.failCount} 条）${failed}`);
-        } else {
-          setForceSendMsg(`❌ 强制发送失败${result.error ? `：${result.error}` : ''}`);
-        }
-        setLastSendResult(result);
-        await loadStatus();
-        setTimeout(() => {
-          setForceSendMsg(null);
-          window.dispatchEvent(new CustomEvent('log-panel:auto-collapse'));
-        }, 4000);
-      }).catch((err) => {
-        setForceSendMsg(`❌ 强制发送异常：${String(err)}`);
-        setTimeout(() => setForceSendMsg(null), 4000);
-      }).finally(() => {
-        setSending(false);
-      });
-    }
-  }, [location.state, navigate, loadStatus]);
-
-  // 发送
-  const handleSend = useCallback(async (force = false) => {
-    setSending(true);
-    setSendResult(null);
-    setError(null);
-    // 展开日志
-    window.dispatchEvent(new CustomEvent('log-panel:auto-expand'));
-    try {
-      const result: SparkSendResult = await window.electronAPI.sparkSend(force);
-      if (result.success) {
-        setSendResult(`发送成功！(${result.sentCount} 条)${
-          result.failCount > 0 ? `，${result.failCount} 条失败` : ''
-        }`);
-        if (result.failCount === 0) {
-          clickCountRef.current = 0;
-          setUnlockText('');
-        }
-      } else if (result.sentCount > 0) {
-        const failed = result.failedUsers?.length ? `：失败好友 ${result.failedUsers.join('、')}` : '';
-          setSendResult(`部分发送完成（成功 ${result.sentCount} 条，失败 ${result.failCount} 条）${failed}`);
-      } else {
-        setSendResult(`发送失败${result.error ? `：${result.error}` : ''}`);
-      }
-      setLastSendResult(result);
-      await loadStatus();
-      // 发送完成 → 自动收起日志
-      setTimeout(() => window.dispatchEvent(new CustomEvent('log-panel:auto-collapse')), 2000);
-    } catch (err) {
-      setError(String(err));
-    }
-    setSending(false);
-  }, [loadStatus]);
-
-  // 灰色按钮点击（彩蛋解锁，使用 ref 避免 React 状态闭包问题）
-  const handleGrayClick = useCallback(() => {
-    if (mouseMovedRef.current) {
-      clickCountRef.current = 0;
-      mouseMovedRef.current = false;
-      setUnlockText('');
-      return;
-    }
-    clickCountRef.current += 1;
-    const cnt = clickCountRef.current;
-    if (cnt <= 5) {
-      // 前 5 次：安静计数
-      setUnlockText('');
-    } else if (cnt <= 10) {
-      // 显示倒计时：11-cnt
-      setUnlockText(`点击${11 - cnt}次后解锁`);
-    } else {
-      // >10: 已解锁 → 跳转好友页选择强制发送对象
-      clickCountRef.current = 0;
-      setUnlockText('');
-      navigate('/friends?mode=force-send');
-    }
-  }, [navigate]);
-
-  // 刷新天数
-  const handleRefresh = useCallback(async () => {
-    setRefreshing(true);
-    setError(null);
-    window.dispatchEvent(new CustomEvent('log-panel:auto-expand'));
-    try {
-      const result = await window.electronAPI.sparkRefreshDays(true);
-      if (!result.success) {
-        throw new Error(result.error || '刷新火花天数失败');
-      }
-      await loadStatus();
-      setTimeout(() => window.dispatchEvent(new CustomEvent('log-panel:auto-collapse')), 2000);
-    } catch (err) {
-      setError(String(err));
-    }
-    setRefreshing(false);
-  }, [loadStatus]);
-
-  // 好友数量独立于火花天数缓存，避免首页“今日状态”随天数列表联动。
-  const friendCount = status?.days ? Object.keys(status.days).length : 0;
-  const todaySentUsers = status?.sentUsers || [];
-
-  const today = new Date().toLocaleDateString('zh-CN', {
-    year: 'numeric',
-    month: 'long',
-    day: 'numeric',
-    weekday: 'long',
-  });
+  const days = Object.entries(status?.days ?? {}).sort(([a, first], [b, second]) =>
+    second - first || a.localeCompare(b, 'zh-CN'));
+  const sentUsers = status?.sentUsers || [];
+  const friends = status?.friendCount ?? 0;
+  const checked = status?.daysUpdatedAt ? Date.parse(status.daysUpdatedAt) : NaN;
+  const sentToday = status?.sentToday === true;
+  const canAct = !!status && friends > 0;
+  const sendLabel = busy === 'send' ? '发送中…' :
+    failedUsers.length ? `重试 ${failedUsers.length} 位好友` : sentToday ? '选择好友重发' : '立即发送';
 
   return (
-    <div className="w-full space-y-6">
-      {/* 标题 */}
-      <div className="flex items-center justify-between mb-2">
-        <div className="flex items-center gap-3">
-          <Sparkles size={28} style={{ color: 'var(--accent)' }} />
+    <div className="mx-auto w-full max-w-[1360px] space-y-5">
+      <header className="flex flex-wrap items-center justify-between gap-4">
+        <div className="flex items-center gap-3.5">
+          <span className="grid h-11 w-11 shrink-0 place-items-center rounded-2xl border border-pink-300/20 bg-pink-400/10 text-pink-300">
+            <Sparkles size={23} aria-hidden="true" />
+          </span>
           <div>
-            <h1 className="text-2xl font-bold text-white">AutoDouyinSpark</h1>
-            <p className="text-sm text-gray-500">{today}</p>
+            <h1 className="text-2xl font-bold tracking-tight text-white">AutoDouyinSpark</h1>
+            <p className="mt-0.5 text-sm text-slate-400">{dateLabel.format(new Date())}</p>
           </div>
         </div>
-      </div>
+        {status && (
+          <div className="flex flex-wrap items-center gap-2 rounded-xl border border-white/10 bg-slate-950/25 px-3 py-2 text-sm">
+            <span className={`h-2 w-2 rounded-full ${status.cookieValid ? 'bg-emerald-400' : 'bg-slate-500'}`} />
+            <span className="text-slate-200">{status.cookieValid ? '已登录' : '登录状态待确认'}</span>
+            {status.cookieNames?.length ? (
+              <button type="button" onClick={() => cookieDialog.current?.showModal()}
+                className="rounded-md p-1 text-slate-400 hover:bg-white/10 hover:text-white"
+                aria-label="查看 Cookie 详情"><Info size={16} /></button>
+            ) : (
+              <button type="button" className="text-pink-300 hover:text-pink-100"
+                onClick={() => navigate('/login')}>账户</button>
+            )}
+          </div>
+        )}
+      </header>
 
-      {loading ? (
-        <div className="text-center py-12">
-          <p className="text-gray-500">加载中...</p>
+      {loading ? <LoadingSpinner message="读取首页状态…" /> : <UpdateBanner />}
+      {feedback && (
+        <div role={feedback.tone === 'error' ? 'alert' : 'status'} className={`flex items-start gap-2 rounded-xl border px-4 py-3 text-sm ${
+          feedback.tone === 'success' ? 'border-emerald-400/20 bg-emerald-500/10 text-emerald-200'
+            : feedback.tone === 'warning' ? 'border-amber-400/20 bg-amber-500/10 text-amber-100'
+            : 'border-rose-400/20 bg-rose-500/10 text-rose-200'
+        }`}>
+          {feedback.tone === 'success' ? <CheckCircle size={17} className="mt-0.5 shrink-0" /> : <AlertCircle size={17} className="mt-0.5 shrink-0" />}
+          {feedback.text}
         </div>
-      ) : (
-        <>
-          {/* 自动更新提示 */}
-          <UpdateBanner />
-
-          {/* 错误提示 */}
-          {error && (
-            <div className="p-3 rounded-lg bg-red-900/30 border border-red-800/50 flex items-start gap-2 mb-4">
-              <AlertCircle size={16} className="text-red-400 mt-0.5 shrink-0" />
-              <span className="text-red-300 text-sm">{error}</span>
-            </div>
-          )}
-
-          {/* 发送结果提示 */}
-          {sendResult && (
-            <div className={`p-3 rounded-lg flex items-start gap-2 mb-4 ${
-              sendResult.includes('成功')
-                ? 'bg-green-900/30 border border-green-800/50'
-                : 'bg-red-900/30 border border-red-800/50'
-            }`}>
-              {sendResult.includes('成功') ? (
-                <CheckCircle size={16} className="text-green-400 mt-0.5 shrink-0" />
-              ) : (
-                <XCircle size={16} className="text-red-400 mt-0.5 shrink-0" />
-              )}
-              <span className={sendResult.includes('成功') ? 'text-green-300 text-sm' : 'text-red-300 text-sm'}>
-                {sendResult}
-              </span>
-            </div>
-          )}
-
-          {/* 强制发送提示条（非弹窗，不需要关闭） */}
-          {forceSendMsg && (
-            <div className={`p-3 rounded-lg flex items-center gap-3 mb-4 ${
-              forceSendMsg.startsWith('✅')
-                ? 'bg-green-900/30 border border-green-800/50'
-                : forceSendMsg.startsWith('❌')
-                ? 'bg-red-900/30 border border-red-800/50'
-                : 'bg-blue-900/30 border border-blue-800/50'
-            }`}>
-              {forceSendMsg.startsWith('发送') ? (
-                <Loader2 size={18} className="animate-spin text-blue-400 shrink-0" />
-              ) : forceSendMsg.startsWith('✅') ? (
-                <CheckCircle size={18} className="text-green-400 shrink-0" />
-              ) : (
-                <XCircle size={18} className="text-red-400 shrink-0" />
-              )}
-              <span className={`text-sm font-medium ${
-                forceSendMsg.startsWith('✅') ? 'text-green-300'
-                : forceSendMsg.startsWith('❌') ? 'text-red-300'
-                : 'text-blue-300'
+      )}
+      {!loading && (
+        <div className="grid gap-4 lg:grid-cols-[minmax(0,0.94fr)_minmax(0,1.06fr)]">
+          <section aria-labelledby="today-heading" className="surface-card flex h-[382px] min-w-0 flex-col rounded-2xl p-5 sm:p-6">
+            <div className="flex items-center justify-between gap-3">
+              <h2 id="today-heading" className="text-lg font-semibold text-white">今日状态</h2>
+              <span className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium ${
+                sentToday ? 'bg-emerald-400/10 text-emerald-300' : 'bg-amber-400/10 text-amber-200'
               }`}>
-                {forceSendMsg}
+                <span className="h-1.5 w-1.5 rounded-full bg-current" />
+                {sentToday ? '已发送' : sentUsers.length ? '部分发送' : '待发送'}
               </span>
             </div>
-          )}
-
-          {/* 2x2 网格布局 */}
-          <div className="grid grid-cols-1 lg:grid-cols-2 items-stretch gap-5">
-            {/* 左上：今日状态 */}
-            <div
-              className="relative h-full min-h-[420px] overflow-hidden p-6 rounded-2xl border border-pink-400/20 shadow-xl shadow-black/10"
-              style={{
-                background: 'linear-gradient(135deg, rgba(233,69,96,0.20), var(--bg-secondary) 48%, rgba(22,33,62,0.96))',
-              }}
-            >
-              <div className="absolute -right-12 -top-12 h-32 w-32 rounded-full bg-pink-500/10 blur-2xl" />
-              <div className="relative flex items-center justify-between mb-5">
-                <div>
-                  <p className="text-xs uppercase tracking-[0.22em] text-pink-200/60">TODAY</p>
-                  <h2 className="text-xl font-semibold text-white mt-1">今日状态</h2>
-                </div>
-                <div className="flex items-center gap-2">
-                  <div className={`w-2.5 h-2.5 rounded-full shadow-lg ${
-                    status?.sentToday ? 'bg-green-400' : 'bg-yellow-400'
-                  }`} />
-                  <span className={`text-sm ${
-                    status?.sentToday ? 'text-green-400' : 'text-yellow-400'
-                  }`}>
-                    {status?.sentToday ? '已发送' : '未发送'}
-                  </span>
-                </div>
+            <dl className="mt-5 grid grid-cols-2 gap-3">
+              <div className="min-w-0 rounded-xl border border-pink-300/10 bg-pink-400/[0.06] p-3 sm:p-4">
+                <dt className="flex items-center gap-1.5 text-sm text-slate-300"><Flame size={16} className="shrink-0 text-pink-300" />连续续火</dt>
+                <dd className="mt-2 text-3xl font-bold tabular-nums text-white">{status?.streak ?? '–'} <span className="text-sm font-normal text-slate-400">天</span></dd>
               </div>
-
-              <div className="relative grid grid-cols-2 items-start gap-3">
-                <div className="p-4 rounded-xl border border-white/5 bg-black/15">
-                  <div className="flex items-center gap-2 mb-2">
-                    <Flame size={16} style={{ color: 'var(--accent)' }} />
-                    <span className="text-sm text-gray-400">本工具连续续火</span>
-                  </div>
-                  <span className="text-3xl font-bold text-white">
-                    {status?.streak ?? 0}
-                  </span>
-                  <span className="text-sm text-gray-500 ml-1">天</span>
-                </div>
-
-                <div className="p-4 rounded-xl border border-white/5 bg-black/15">
-                  <div className="flex items-center gap-2 mb-2">
-                    <Users size={16} style={{ color: '#60a5fa' }} />
-                    <span className="text-sm text-gray-400">追踪好友</span>
-                  </div>
-                  <span className="text-3xl font-bold text-white">
-                    {friendCount}
-                  </span>
-                  <span className="text-sm text-gray-500 ml-1">人</span>
-                </div>
+              <div className="min-w-0 rounded-xl border border-sky-300/10 bg-sky-400/[0.06] p-3 sm:p-4">
+                <dt className="flex items-center gap-1.5 text-sm text-slate-300"><Users size={16} className="shrink-0 text-sky-300" />追踪好友</dt>
+                <dd className="mt-2 text-3xl font-bold tabular-nums text-white">{status?.friendCount ?? '–'} <span className="text-sm font-normal text-slate-400">人</span></dd>
               </div>
-
-              <div className="relative mt-4 rounded-xl border border-white/5 bg-black/15 px-4 py-3">
-                <div className="flex items-center gap-2 text-xs text-gray-400">
-                  <CheckCircle size={14} className={status?.sentToday ? 'text-green-400' : 'text-gray-500'} />
-                  <span>{todaySentUsers.length > 0 ? `今日已发送给 ${todaySentUsers.length} 位好友` : '今日尚未完成发送'}</span>
-                </div>
-                {todaySentUsers.length > 0 && (
-                  <p className="mt-1 truncate text-sm text-white" title={todaySentUsers.join('、')}>
-                    {todaySentUsers.join('、')}
-                  </p>
-                )}
-                {status?.lastSend && (
-                  <div className="mt-2 flex items-center gap-2 text-xs text-gray-500">
-                  <Clock size={14} />
-                  <span>上次发送: {status.lastSend}</span>
-                  </div>
-                )}
-              </div>
+            </dl>
+            <div className="mt-4 min-h-0 flex-1 overflow-auto rounded-xl border border-white/[0.07] bg-black/10 p-3.5">
+              <p className="flex items-center gap-2 text-sm font-medium text-slate-200">
+                <CheckCircle size={15} className={sentUsers.length ? 'text-emerald-300' : 'text-slate-500'} />
+                {sentUsers.length ? `今日已发送给 ${sentUsers.length} 位好友` : '今日暂无发送记录'}
+              </p>
+              {sentUsers.length > 0 && <p className="mt-1.5 break-words text-sm text-slate-300">{sentUsers.join('、')}</p>}
+              {status?.lastSend && <p className="mt-2 flex items-center gap-2 text-xs text-slate-400"><Clock size={13} /> 上次发送 {status.lastSend}</p>}
             </div>
+            <div className="mt-4">
+              <button type="button" className={`${buttonStyle} ${sentToday && !failedUsers.length ? 'border border-white/15 text-slate-100 hover:bg-white/10' : 'bg-pink-700 text-white hover:bg-pink-600'}`}
+                disabled={!!busy || !canAct} onClick={() => {
+                  if (failedUsers.length) void runAction('send', failedUsers);
+                  else if (sentToday) navigate('/friends?mode=force-send');
+                  else void runAction('send');
+                }}>
+                {busy === 'send' ? <RefreshCw size={16} className="animate-spin" /> : <Send size={16} />}
+                {sendLabel}
+              </button>
+            </div>
+          </section>
 
-            {/* 右上：火花天数 */}
-            {status?.days && Object.keys(status.days).length > 0 && (
-              <div
-                className="flex h-full min-h-[420px] flex-col p-6 rounded-2xl border border-blue-300/10 shadow-xl shadow-black/10"
-                style={{ background: 'linear-gradient(135deg, rgba(96,165,250,0.10), var(--bg-secondary) 55%)' }}
-              >
-                <div className="flex items-end justify-between mb-4">
-                  <div>
-                    <p className="text-xs uppercase tracking-[0.22em] text-blue-200/50">STREAKS</p>
-                    <h2 className="text-xl font-semibold text-white mt-1">火花天数</h2>
-                  </div>
-                  <Flame size={24} className="text-orange-400" />
-                </div>
-                <div className="min-h-0 flex-1 space-y-3 overflow-y-auto pr-1">
-                  {Object.entries(status.days).map(([username, days]) => (
-                    <div
-                      key={username}
-                      className="flex items-center justify-between p-3 rounded-xl border border-white/5 bg-black/15 transition-colors hover:bg-white/5"
-                    >
-                      <div className="flex items-center gap-3">
-                        {status?.avatars?.[username] ? (
-                          <img
-                            src={status.avatars[username]}
-                            alt={username}
-                            className="w-8 h-8 rounded-full object-cover"
-                            onError={(e) => {
-                              (e.target as HTMLImageElement).style.display = 'none';
-                              (e.target as HTMLImageElement).nextElementSibling?.classList.remove('hidden');
-                            }}
-                          />
-                        ) : null}
-                        <div
-                          className={`w-8 h-8 rounded-full flex items-center justify-center text-white font-bold text-xs ${
-                            status?.avatars?.[username] ? 'hidden' : ''
-                          }`}
-                          style={{ backgroundColor: 'var(--accent)' }}
-                        >
-                          {username.charAt(0)}
-                        </div>
-                        <span className="text-white text-sm">{username}</span>
-                      </div>
-                      <div className="flex items-center gap-1">
-                        <Flame size={14} style={{ color: 'var(--accent)' }} />
-                        <span className="text-white font-bold">{days}</span>
-                        <span className="text-gray-500 text-xs">天</span>
-                      </div>
-                    </div>
-                  ))}
-                </div>
+          <section aria-labelledby="days-heading" aria-busy={busy === 'refresh'} className="surface-card flex h-[382px] min-w-0 flex-col rounded-2xl p-5 sm:p-6">
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div>
+                <h2 id="days-heading" className="text-lg font-semibold text-white">火花天数</h2>
+                <p className="mt-1 text-xs text-slate-400">
+                  {Number.isFinite(checked) ? `上次读取 ${refreshTime.format(checked)} · ${days.length} 位好友` : '暂无读取记录'}
+                </p>
+              </div>
+              <button type="button" className={`${buttonStyle} border border-white/15 text-slate-100 hover:bg-white/10`}
+                onClick={() => void runAction('refresh')} disabled={!!busy || !canAct}>
+                <RefreshCw size={16} className={busy === 'refresh' ? 'animate-spin' : ''} />
+                {busy === 'refresh' ? '读取中…' : '刷新天数'}
+              </button>
+            </div>
+            {days.length > 0 ? (
+              <ul aria-label="好友火花天数" tabIndex={0}
+                className="mt-4 min-h-0 flex-1 space-y-2 overflow-y-auto rounded-xl pr-1 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-300">
+                {days.map(([name, count]) => (
+                  <li key={name} className="flex min-w-0 items-center gap-3 rounded-xl border border-white/[0.06] bg-black/15 px-3 py-2">
+                    <span className="relative grid h-9 w-9 shrink-0 place-items-center overflow-hidden rounded-full bg-pink-900/50 text-xs font-semibold text-pink-100">
+                      {Array.from(name)[0]}
+                      {status?.avatars?.[name] && <img src={status.avatars[name]} alt="" className="absolute inset-0 h-full w-full object-cover"
+                        onError={event => { event.currentTarget.hidden = true; }} />}
+                    </span>
+                    <span className="min-w-0 flex-1 truncate text-sm font-medium text-slate-100" title={name}>{name}</span>
+                    <span className="flex shrink-0 items-center gap-1.5 text-sm font-semibold tabular-nums text-orange-200">
+                      <Flame size={15} aria-hidden="true" />{count}<span className="text-xs font-normal text-slate-400">天</span>
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <div className="mt-4 grid min-h-0 flex-1 place-content-center justify-items-center gap-2 rounded-xl border border-dashed border-white/15 px-4 text-center">
+                <Flame size={24} className="text-orange-300/80" />
+                <p className="text-sm font-medium text-slate-200">{friends ? '暂无火花天数' : '暂无追踪好友'}</p>
+                {friends ? <p className="text-xs text-slate-400">点击刷新天数读取私信会话。</p> :
+                  <button type="button" onClick={() => navigate('/friends')} className="text-sm text-pink-300 hover:text-pink-100">前往好友管理</button>}
               </div>
             )}
-
-            {/* 左下：Cookie 状态 */}
-            <div
-              className="p-6 rounded-2xl border border-gray-700/50 relative shadow-lg shadow-black/10"
-              style={{ background: 'linear-gradient(135deg, rgba(34,197,94,0.08), var(--bg-secondary) 55%)' }}
-            >
-              <div className="flex items-center justify-between w-full">
-                <div className="flex items-center gap-3">
-                  <div className={`w-4 h-4 rounded-full ${
-                    status?.cookieValid ? 'bg-green-400' : 'bg-red-400'
-                  }`} />
-                  <span className="text-gray-300 text-base font-medium">
-                    Cookie {status?.cookieValid ? '有效' : '无效'}
-                  </span>
-                </div>
-                <div className="flex items-center gap-2">
-                  {!status?.cookieValid && (
-                    <button
-                      className="text-xs px-3 py-1 rounded text-white hover:opacity-90"
-                      style={{ backgroundColor: 'var(--accent)' }}
-                      onClick={() => navigate('/login')}
-                    >
-                      重新登录
-                    </button>
-                  )}
-                  <button
-                    className="w-7 h-7 rounded-full flex items-center justify-center text-gray-400 hover:text-white hover:bg-gray-700/30 transition-colors border border-gray-600"
-                    style={{ position: 'absolute', top: '20px', right: '20px' }}
-                    onClick={() => setShowCookieInfo(true)}
-                    title="查看 Cookie 详情"
-                  >
-                    <Info size={14} />
-                  </button>
-                </div>
-              </div>
-              {status && (
-                <div className="mt-3 text-xs text-gray-500">
-                  共 {status?.cookieTotal ?? '?'} 条 cookie，{status?.cookieValidCount ?? '?'} 条有效
-                </div>
-              )}
-
-              {/* Cookie 详情弹窗 */}
-              {showCookieInfo && status?.cookieNames && (
-                <div
-                  className="fixed inset-0 z-50"
-                  onClick={() => setShowCookieInfo(false)}
-                >
-                  <div
-                    className="absolute p-4 rounded-lg border border-gray-700/50 w-72 max-h-64 flex flex-col shadow-lg"
-                    style={{
-                      backgroundColor: 'var(--bg-secondary)',
-                      left: '20px',
-                      bottom: '20px',
-                    }}
-                    onClick={(e) => e.stopPropagation()}
-                  >
-                    <div className="flex items-center justify-between mb-2">
-                      <h3 className="text-white font-semibold text-xs">Cookie 列表</h3>
-                      <button
-                        className="p-0.5 rounded hover:bg-gray-700/30 text-gray-400 hover:text-white transition-colors"
-                        onClick={() => setShowCookieInfo(false)}
-                      >
-                        <X size={12} />
-                      </button>
-                    </div>
-                    <div className="overflow-auto space-y-0.5 flex-1">
-                      {status.cookieNames.map((name, i) => (
-                        <div key={i} className="text-[11px] text-gray-400 py-0.5 px-1.5 rounded hover:bg-gray-800/50 font-mono">
-                          {name}
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                </div>
-              )}
-            </div>
-
-            {/* 右下：操作按钮 */}
-            <div
-              className="p-6 rounded-2xl border border-gray-700/50 flex items-center gap-4 shadow-lg shadow-black/10"
-              style={{ background: 'linear-gradient(135deg, rgba(96,165,250,0.08), var(--bg-secondary) 55%)' }}
-            >
-              <button
-                className="flex-1 px-6 py-3 rounded-lg text-white font-medium transition-all duration-300 flex items-center justify-center gap-2"
-                style={{
-                  backgroundColor: status?.sentToday
-                    ? unlockText ? 'var(--accent)' : 'rgba(100, 100, 100, 0.5)'
-                    : 'var(--accent)',
-                  opacity: sending ? 0.5 : 1,
-                  cursor: sending ? 'not-allowed' : 'pointer',
-                }}
-                onClick={sending ? undefined : (
-                  status?.sentToday ? handleGrayClick
-                  : () => handleSend(true)
-                )}
-                disabled={sending}
-                onMouseMove={() => { mouseMovedRef.current = true; }}
-              >
-                {sending ? (
-                  <RefreshCw size={18} className="animate-spin" />
-                ) : (
-                  <Send size={18} />
-                )}
-                <span>
-                  {sending ? '发送中...'
-                    : unlockText || (lastSendResult?.failCount
-                      ? `重试失败(${lastSendResult.failCount})`
-                      : '立即发送')}
-                </span>
-              </button>
-
-              <button
-                className="flex-1 px-6 py-3 rounded-lg text-gray-300 font-medium border border-gray-700 transition-all hover:bg-gray-700 disabled:opacity-50 flex items-center justify-center gap-2"
-                onClick={handleRefresh}
-                disabled={refreshing}
-              >
-                <RefreshCw size={18} className={refreshing ? 'animate-spin' : ''} />
-                <span>{refreshing ? '刷新中...' : '刷新天数'}</span>
-              </button>
-            </div>
-          </div>
-        </>
+          </section>
+        </div>
       )}
+
+      <dialog ref={cookieDialog} className="surface-card m-auto max-h-[75vh] w-80 max-w-[90vw] rounded-2xl p-5 text-slate-100 backdrop:bg-black/55">
+        <div className="flex items-center justify-between gap-3">
+          <h2 className="font-semibold">Cookie 详情</h2>
+          <button type="button" aria-label="关闭" onClick={() => cookieDialog.current?.close()}
+            className="rounded-md p-1.5 text-slate-400 hover:bg-white/10 hover:text-white"><X size={16} /></button>
+        </div>
+        <p className="mt-2 text-sm text-slate-400">共 {status?.cookieTotal ?? 0} 条，{status?.cookieValidCount ?? 0} 条有效</p>
+        <ul className="mt-3 max-h-48 space-y-1 overflow-y-auto text-sm text-slate-300">
+          {status?.cookieNames?.map((name, index) => <li key={`${name}-${index}`} className="break-all rounded bg-white/5 px-2 py-1">{name}</li>)}
+        </ul>
+      </dialog>
     </div>
   );
-};
-
-export default DashboardPage;
+}

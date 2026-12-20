@@ -28,6 +28,7 @@ import time
 import subprocess
 import sys
 from datetime import datetime
+from process_status import is_process_running
 
 # 调试日志（同时输出到 stderr + 火花日志文件）
 def _log(msg: str):
@@ -173,8 +174,7 @@ def _acquire_login_lock(data_dir: str) -> bool:
                 with open(lock_path, "r", encoding="utf-8") as handle:
                     lock_data = json.load(handle)
                     owner_pid = int(lock_data.get("pid", 0)) if isinstance(lock_data, dict) else 0
-                if owner_pid > 0:
-                    os.kill(owner_pid, 0)
+                if is_process_running(owner_pid):
                     return False
             except (OSError, ValueError, json.JSONDecodeError):
                 pass
@@ -204,24 +204,16 @@ def _release_login_lock(data_dir: str) -> None:
 def _spark_is_running(data_dir: str) -> bool:
     """检查续火花进程锁，避免登录流程清理正在使用的 Cookie。"""
     lock_path = os.path.join(data_dir, ".spark_lock")
-    if not os.path.exists(lock_path):
-        return False
     try:
         with open(lock_path, "r", encoding="utf-8") as handle:
             lock_data = json.load(handle)
-            owner_pid = int(lock_data.get("pid", 0)) if isinstance(lock_data, dict) else 0
-        if owner_pid <= 0:
-            return False
-        try:
-            os.kill(owner_pid, 0)
-            return True
-        except OSError:
-            os.remove(lock_path)
-            return False
-    except (OSError, ValueError, json.JSONDecodeError, TypeError):
-        try: os.remove(lock_path)
-        except OSError: pass
+        owner_pid = lock_data.get("pid", 0) if isinstance(lock_data, dict) else lock_data
+        return is_process_running(int(owner_pid))
+    except FileNotFoundError:
         return False
+    except (OSError, ValueError, TypeError):
+        # A worker may still be writing the new lock file.
+        return True
 
 
 def _write_login_cache(data_dir: str) -> None:
@@ -365,12 +357,8 @@ def start_login(data_dir: str) -> dict:
                 return {"success": False, "error": "登录超时（5 分钟）", "browserPid": browser_pid}
 
             # 检查浏览器是否还在运行
-            if browser_pid:
-                try:
-                    os.kill(browser_pid, 0)
-                except OSError:
-                    # 浏览器被用户手动关闭
-                    return {"success": False, "error": "浏览器窗口已关闭", "browserPid": browser_pid}
+            if browser_pid and not is_process_running(browser_pid):
+                return {"success": False, "error": "浏览器窗口已关闭", "browserPid": browser_pid}
 
             # 读取 Cookie 检测登录状态
             try:
@@ -448,12 +436,8 @@ def poll_login(data_dir: str) -> dict:
             browser_pid = state.get("pid")
 
             # 检查浏览器进程
-            if browser_pid and browser_pid > 0:
-                try:
-                    os.kill(browser_pid, 0)
-                except OSError:
-                    # 浏览器已退出，但 Cookie 文件不存在
-                    return {"status": "failed"}
+            if browser_pid and not is_process_running(browser_pid):
+                return {"status": "failed"}
 
             # 检查超时
             if time.time() - started > _LOGIN_TIMEOUT:

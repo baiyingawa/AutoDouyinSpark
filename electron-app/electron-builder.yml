@@ -5,7 +5,6 @@ directories:
   buildResources: resources
 files:
   - dist/**/*
-  - python/**/*
   - package.json
 extraResources:
   - from: python

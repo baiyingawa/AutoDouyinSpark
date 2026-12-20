@@ -285,7 +285,7 @@ const FriendsPage: React.FC = () => {
       if (result.success) {
         setUsers(result.users || []);
         if (isForceSendMode) {
-          setSelectedUsers(new Set((result.users || []).map((u) => u.name)));
+          setSelectedUsers(new Set());
         }
       } else {
         setError('加载好友列表失败');
@@ -460,9 +460,10 @@ const FriendsPage: React.FC = () => {
   }, []);
 
   const handleForceSend = useCallback(() => {
+    if (!selectedUsers.size || sending) return;
     setSending(true);
     navigate('/', { state: { forceSendTriggered: true, forceSendUsers: Array.from(selectedUsers) } });
-  }, [navigate, selectedUsers]);
+  }, [navigate, selectedUsers, sending]);
 
   const handleCancel = useCallback(() => {
     navigate('/');

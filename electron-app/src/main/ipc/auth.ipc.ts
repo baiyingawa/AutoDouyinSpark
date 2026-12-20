@@ -132,9 +132,10 @@ export function registerAuthHandlers(logManager?: LogManager): void {
   // 检查登录状态
   ipcMain.handle(IPC_CHANNELS.AUTH_CHECK_STATUS, async () => {
     try {
-      const result = await pythonEngine.checkLogin();
+      const dataDir = getSharedDataDir();
+      const result = await pythonEngine.checkLogin(dataDir);
       const valid = result.valid === true;
-      const expired = result.expired === true;
+      const expired = result.expired === true && dataDir === getSharedDataDir();
       // 仅在引擎明确识别到登录页时才通知前端跳转；网络异常不能踢出用户。
       if (expired) {
         BrowserWindow.getAllWindows().forEach((w) => {
@@ -142,7 +143,7 @@ export function registerAuthHandlers(logManager?: LogManager): void {
         });
       }
       return {
-        success: true,
+        success: result.success === true,
         valid,
         expired,
         checkedAt: result.checkedAt || new Date().toISOString(),

@@ -12,7 +12,7 @@ interface ProtectedRouteProps {
  */
 const ProtectedRoute: React.FC<ProtectedRouteProps> = ({ children, fallback }) => {
   const [checking, setChecking] = useState(true);
-  const [valid, setValid] = useState(false);
+  const [expired, setExpired] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
@@ -20,10 +20,10 @@ const ProtectedRoute: React.FC<ProtectedRouteProps> = ({ children, fallback }) =
       try {
         const result = await window.electronAPI.authCheckStatus();
         if (!cancelled) {
-          setValid(result.valid === true);
+          setExpired(result.expired === true);
         }
       } catch {
-        if (!cancelled) setValid(false);
+        // A failed IPC request does not determine the account's login state.
       }
       if (!cancelled) setChecking(false);
     };
@@ -39,7 +39,7 @@ const ProtectedRoute: React.FC<ProtectedRouteProps> = ({ children, fallback }) =
     );
   }
 
-  if (!valid) {
+  if (expired) {
     return <Navigate to="/login" replace />;
   }
 

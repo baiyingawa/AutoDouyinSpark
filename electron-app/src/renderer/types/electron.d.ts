@@ -3,7 +3,13 @@ export interface SparkStatusResult {
   sentToday: boolean;
   streak: number;
   days: Record<string, number>;
+  daysUpdatedAt?: string | null;
+  friendCount?: number;
   cookieValid: boolean;
+  cookieTotal?: number;
+  cookieValidCount?: number;
+  cookieNames?: string[];
+  error?: string;
   avatars?: Record<string, string>;
   lastSend: string | null;
   sentUsers?: string[];
@@ -46,6 +52,7 @@ export interface LoginPollResult {
 }
 
 export interface LoginCheckResult {
+  expired?: boolean;
   success: boolean;
   valid: boolean;
   checkedAt?: string;
@@ -177,7 +184,7 @@ export interface ElectronAPI {
   // 续火花
   sparkSend: (force?: boolean, users?: string[]) => Promise<SparkSendResult>;
   sparkStatus: () => Promise<SparkStatusResult>;
-  sparkRefreshDays: (force?: boolean) => Promise<{ success: boolean; error?: string }>;
+  sparkRefreshDays: (force?: boolean) => Promise<{ success: boolean; observedCount?: number; error?: string }>;
   sparkSchedulerStatus: () => Promise<{
     success: boolean;
     running: boolean;

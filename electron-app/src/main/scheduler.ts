@@ -240,7 +240,7 @@ export class SparkScheduler {
           lastCheck: this.lastCheckTime,
           nextAction: 'login_invalid',
         });
-        this._bringToFrontAndShowLogin();
+        if (dataDir === this.getDataDir()) this._bringToFrontAndShowLogin();
         return;
       }
 
